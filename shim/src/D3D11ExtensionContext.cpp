@@ -15,6 +15,7 @@ Notes:      Implements D3D11ExtensionContext: version negotiation, DXVK
 
 \*****************************************************************************/
 #include "Stdafx.h"
+#include "Trace.h"
 
 #include "DxvkInterfaces.h"
 
@@ -50,6 +51,7 @@ HRESULT D3D11ExtensionContext::GetSupportedVersions(const void* pDevice, INTCExt
 
 HRESULT D3D11ExtensionContext::InitExtensions(const void* pDevice, void** ppfnExtensionFuncs, UINT32 extensionFuncsSize, INTCExtensionInfo* pExtensionInfo, INTCExtensionAppInfo1* pExtensionAppInfo)
 {
+    XessOverlayInstall(true);
     HRESULT                    result                 = S_OK;
     INTCExtensionVersionHelper driverSupportedVersion = c_MaxDriverSupportedExtVersion;
 

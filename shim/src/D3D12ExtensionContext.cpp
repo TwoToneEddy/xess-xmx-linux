@@ -42,6 +42,7 @@ HRESULT D3D12ExtensionContext::InitExtensions(const void* pDevice, void** ppfnEx
            pExtensionInfo->RequestedExtensionVersion.HWFeatureLevel, pExtensionInfo->RequestedExtensionVersion.APIVersion,
            pExtensionInfo->RequestedExtensionVersion.Revision, (int)internalExtensions, pDevice);
     TraceCallers("InitExtensions");
+    XessOverlayInstall(false);
     XefgNoteDevice(pDevice);   // XeSS-FG: hooks for XESS_FG=5..8 / IGDEXT_XEFG_LOG (dll/XefgHook.cpp)
     if (XmxFallbackActive(reinterpret_cast<ID3D12Device*>(const_cast<void*>(pDevice))))
     {

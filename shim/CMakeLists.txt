@@ -30,6 +30,7 @@ set(SOURCES
     ${DLL_DIR}/XellHook.cpp
     ${DLL_DIR}/XefgAnswers.cpp
     ${DLL_DIR}/XefgHook.cpp
+    ${DLL_DIR}/XessOverlay.cpp
     ${DLL_DIR}/HookUtil.cpp
     ${DLL_DIR}/GpuInfo.cpp
     ${DLL_DIR}/XellDriver.cpp

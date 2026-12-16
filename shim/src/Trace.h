@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdarg>
+void XessOverlayInstall(bool d3d11);
 bool TraceOn();   // IGDEXT_TRACE set: work done only for the trace (call stacks, string copies) can be skipped otherwise
 void TraceF(const char* fmt, ...);
 // one line "hh:mm:ss.mmm [thread id] <text>" appended to the file (opened and closed for each line); the shim's logs

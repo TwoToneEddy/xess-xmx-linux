@@ -48,11 +48,26 @@ static int32_t Hook_XefgGetSwapChainPtr(void* ctx, REFIID riid, void** sc)
 }
 static PFN_XefgSetLog g_fgSetLog; static PFN_XefgGetProps g_fgGetProps; static PFN_XefgGetInit g_fgGetInit;
 
+using FgGetVersion = int32_t (*)(uint16_t*);
+static FgGetVersion g_fgVersion;
 static bool g_fgLog = false;
 static void FLog(const char* fmt, ...)
 {
     if (!g_fgLog) return;
     va_list ap; va_start(ap, fmt); AppendLogLine("C:\\igdext_xefg.log", fmt, ap); va_end(ap);
+}
+
+// The overlay needs only state transitions. Keep verbose SDK callbacks and
+// per-frame diagnostic logs opt-in, and keep old launches out of the HUD.
+static char overlayFG[MAX_PATH];
+void FgEvent(const char* fmt, ...)
+{
+    if (overlayFG[0]) {
+        va_list ap; va_start(ap, fmt); AppendLogLine(overlayFG, fmt, ap); va_end(ap);
+    }
+    if (g_fgLog) {
+        va_list ap; va_start(ap, fmt); AppendLogLine("C:\\igdext_xefg.log", fmt, ap); va_end(ap);
+    }
 }
 
 static void XefgLogCb(const char* msg, int32_t level, void*)
@@ -64,7 +79,7 @@ static void XefgReportMax(void* ctx, const char* when)
 {
     XefgProps p = {};
     int32_t r = g_fgGetProps ? g_fgGetProps(ctx, &p) : -1;
-    FLog("  %s: xefgSwapChainGetProperties -> %d, maxSupportedInterpolations %u", when, r, p.maxSupportedInterpolations);
+    FgEvent("  %s: xefgSwapChainGetProperties -> %d, maxSupportedInterpolations %u", when, r, p.maxSupportedInterpolations);
 }
 
 // More than 4x (XESS_FG=5..8): XeSS-FG takes its maximum number of interpolated frames from the Intel Graphics Software
@@ -196,11 +211,16 @@ static void XefgInitBefore(const char* name, void* ctx, const void* params)
 }
 static void XefgInitAfter(void* ctx, int32_t r)
 {
-    if (!g_fgLog) return;
+    if (!g_fgLog && !overlayFG[0]) return;
+    // Query here, outside the loader lock and after the SDK has initialized.
+    uint16_t v[4] = {};
+    if (g_fgVersion && g_fgVersion(v) == 0) FgEvent("XeSS-FG %u.%u.%u", v[0], v[1], v[2]);
     XefgInitParams got = {};
     int32_t g = g_fgGetInit ? g_fgGetInit(ctx, &got) : -1;
-    FLog("  -> %d; initialization parameters (%d): maxInterpolatedFrames %u", r, g, got.maxInterpolatedFrames);
-    XefgReportMax(ctx, "after initialization");
+    FgEvent("  -> %d; initialization parameters (%d): maxInterpolatedFrames %u", r, g, got.maxInterpolatedFrames);
+    // UINT32_MAX asks for the maximum supported by this context.
+    if (g_fgLog || (overlayFG[0] && !r && !g && got.maxInterpolatedFrames == UINT32_MAX))
+        XefgReportMax(ctx, "after initialization");
 }
 
 // The images and the frame latency of vkd3d-proton's swap chain (FgLatency.h has what they are, the numbers and the
@@ -304,12 +324,12 @@ static int32_t Hook_XefgSetNum(void* ctx, uint32_t n)
         if (m != n)
         {
             int32_t r = g_fgSetNum(ctx, m);
-            FLog("xefgSwapChainSetNumInterpolatedFrames(%u): XESS_FG=%d -> %u -> %d", n, want, m, r);
+            FgEvent("xefgSwapChainSetNumInterpolatedFrames(%u): XESS_FG=%d -> %u -> %d", n, want, m, r);
             if (r == 0) return r;
         }
     }
     int32_t r = g_fgSetNum(ctx, n);
-    FLog("xefgSwapChainSetNumInterpolatedFrames(%u) -> %d", n, r);
+    FgEvent("xefgSwapChainSetNumInterpolatedFrames(%u) -> %d", n, r);
     return r;
 }
 
@@ -379,7 +399,7 @@ static int32_t Hook_XefgSetEnabled(void* ctx, uint32_t enable)
     const int32_t r = g_fgSetEnabled(ctx, enable);
     if (r == 0) { g_fgSource = "xefgSwapChainSetEnabled"; InterlockedExchange(&g_fgState, enable != 0); }
     if (r == 0 && enable) ProxyFromContext(ctx);
-    FLog("xefgSwapChainSetEnabled(%u) -> %d", enable, r);
+    FgEvent("xefgSwapChainSetEnabled(%u) -> %d", enable, r);
     return r;
 }
 
@@ -507,7 +527,8 @@ static bool XefgInstallHooks()
     if (ready)
     {
         char path[MAX_PATH] = {}; GetModuleFileNameA(m, path, MAX_PATH);
-        FLog("libxess_fg.dll at %p: %s", m, path);
+        FgEvent("libxess_fg.dll at %p: %s", m, path);
+        g_fgVersion = (FgGetVersion)GetProcAddress(m, "xefgSwapChainGetVersion");
         g_fgSetLog = (PFN_XefgSetLog) GetProcAddress(m, "xefgSwapChainSetLoggingCallback");
         g_fgGetInit = (PFN_XefgGetInit) GetProcAddress(m, "xefgSwapChainD3D12GetInitializationParameters");
         g_fgDestroy = (PFN_XefgDestroy) GetProcAddress(m, "xefgSwapChainDestroy");
@@ -567,6 +588,7 @@ void StartXefgHook()
     // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) or XeSS-FG's Present on
     // a thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) need the hooks
     char b[8];
+    if (GetEnvironmentVariableA("XMX_OVERLAY_FG", overlayFG, MAX_PATH) >= MAX_PATH) overlayFG[0] = 0;
     g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
     bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
     g_fgVendor = raise && !(GetEnvironmentVariableA("IGDEXT_XEFG_VENDOR", b, sizeof(b)) > 0 && atoi(b) == 0);
@@ -574,7 +596,7 @@ void StartXefgHook()
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
     if (g_imgSwitch.bad) FLog("%s is none of auto, off and %d to %d: ignored", fglat::kImagesSwitch, fglat::kImagesMin, fglat::kImagesMax);
-    if (!g_fgLog && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
+    if (!overlayFG[0] && !g_fgLog && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
         g_imgSwitch.mode == fglat::Off)
         return;
     g_fgWanted = true;

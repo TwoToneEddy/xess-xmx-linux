@@ -69,6 +69,9 @@ static HMODULE SelfModule(DWORD flags)
 inline void** volatile g_scVt;          // the virtual table the hooks are in
 void ProxyHook(IUnknown* unk);
 
+// XefgHook.cpp: successful XeLL toggles also affect native frame generation.
+void FgEvent(const char* fmt, ...);
+
 // HookUtil.cpp
 bool PatchThunk(void* thunk, void* hook, void** orig, const char* name);
 enum { WATCH_XELL = 0, WATCH_XEFG = 1, WATCH_COUNT = 2 };

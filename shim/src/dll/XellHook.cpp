@@ -156,7 +156,9 @@ static uint32_t Hook_SetFg(void* ctx, uint32_t a, uint32_t b)
     if (a == 1) { g_savedInterval = g_effInterval; g_fgOnTick = GetTickCount64(); }
     g_mfg = a == 1 ? b : 0;
     g_fgSource = "xellSetFgEnabled"; InterlockedExchange(&g_fgState, g_mfg != 0);
-    return g_origFg(ctx, a, b);
+    uint32_t result = g_origFg(ctx, a, b);
+    if (result == 0) FgEvent("xellSetFgEnabled(%u) -> 0", a == 1 ? b : 0);
+    return result;
 }
 
 static uint32_t Hook_SetSleepMode(void* ctx, const XellSleepParams* p)
