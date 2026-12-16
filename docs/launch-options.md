@@ -265,3 +265,17 @@ Put `xmx-overlay.sh --details` before other launch wrappers. For example, the ov
 * The FSR-to-XeSS bridge logs the first three upscales and every 600th thereafter. Its last logged size is the fallback when there is no recent shim sample.
 * Native FG uses the initialized interpolation count until a successful multiplier change. The overlay follows observed enable changes from XeSS-FG and XeLL. The multiplier includes the rendered frame. These values describe configuration and do not count frames reaching the display.
 * The wrapper sets `XMX_OVERLAY_SR` and `XMX_OVERLAY_FG` and redirects the two FFX logs to the per-game overlay cache via Wine’s Z: drive. It uses a separate MangoHud layout independent of the Gamescope slider. Omit `--details` to keep the original compact display.
+
+### Trying the overlay with ClawDeck
+
+Close games first. In Desktop Mode, download the **clawdeck-overlay** artifact from the desired GitHub Actions build and extract the ZIP. Open a terminal in that folder and run the following as your desktop user.
+
+```bash
+bash clawdeck-test.sh install
+```
+
+The installer reads `~/.local/share/clawdeck/xmx.env`, backs up the active package’s original files, and installs the bundled DLL and script. With the standalone script and no adjacent DLL, it uses an authenticated GitHub CLI to download the artifact from the latest push to TwoToneEddy’s `xess-overlay` branch. You can also pass an extracted bundle directory after `install`.
+
+Enable XMX in ClawDeck and use the Steam launch option printed by the installer. Preserve existing wrappers and use `%command%` only once. The DLL is shared by games using this package. Only games launched with the overlay wrapper request the detailed samples. No separate driver installation is needed.
+
+Run `bash clawdeck-test.sh status` to check the active package or repeat `install` to test a newer bundle. To undo the test, close games, run `bash clawdeck-test.sh restore`, remove the wrapper from Steam, and relaunch with XMX enabled so ClawDeck refreshes the prefix. Restore before updating ClawDeck’s XMX package. If another program has changed the installed files, the script leaves them alone and reports the backup location.

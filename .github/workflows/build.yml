@@ -66,6 +66,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: overlay telemetry and ClawDeck installation in a sandbox
+        run: |
+          bash tools/tests/overlay.sh
+          bash tools/tests/clawdeck-test.sh
       - name: the install scripts in a sandbox
         run: bash tools/tests/install-sandbox.sh
       - name: the Proton hook's launch options in a sandbox
@@ -227,6 +231,15 @@ jobs:
         with:
           name: igdext64-debug
           path: shim/build-debug/igdext64.dll
+      - name: bundle the matching release shim and overlay for ClawDeck
+        shell: bash
+        run: |
+          mkdir clawdeck-overlay
+          cp shim/build/igdext64.dll clawdeck-test.sh xmx-overlay.sh LICENSE shim/LICENSE.md shim/dxvk-igdext_third-party-programs.md clawdeck-overlay/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clawdeck-overlay
+          path: clawdeck-overlay/
       # XESS_FG (frame generation override): the stand-in for Intel's Control Library runtime
       - name: ControlLib.dll
         run: |
