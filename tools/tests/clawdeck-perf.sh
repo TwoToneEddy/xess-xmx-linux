@@ -31,6 +31,7 @@ reject install
 unlink "$dest"
 run_perf install > "$tmp/output"
 grep -Fq 'env MESA=perf-26.3.2~g3 %command%' "$tmp/output"
+grep -Fq 'noxe3opt only' "$tmp/output"
 cmp "$bundle/$so" "$dest/$so"
 run_perf status
 reject install
@@ -51,7 +52,11 @@ run_perf restore
 [[ -f $dest/other && ! -e $dest/$so ]]
 unlink "$dest/other"
 rmdir "$dest"
-bash clawdeck-perf.sh install "$bundle"
+# A build with the per-group switches of patch 0038
+echo 'xess-xmx-perf noxe3opt noxe3fuse noxe3desc noxe3fill noxe3sched noxe3vrt' > "$bundle/$so"
+bash clawdeck-perf.sh install "$bundle" > "$tmp/output"
+grep -Fq 'noxe3sched noxe3vrt' "$tmp/output"
+run_perf status | grep -Fq 'noxe3sched noxe3vrt'
 run_perf clean
 [[ ! -e $dest ]]
 cmp "$conf" "$tmp/before"

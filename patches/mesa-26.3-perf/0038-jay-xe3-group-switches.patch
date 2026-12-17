@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TwoToneEddy <18442293+TwoToneEddy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:18:25 +0000
+Subject: [PATCH] jay: a JAY_DEBUG switch for each group of the Xe3 experiments
+
+noxe3opt still turns off everything from 0028 on. noxe3fuse (0028, 0033),
+noxe3desc (0030), noxe3fill (0031), noxe3sched (0029, 0032) and noxe3vrt
+(0035, 0036) each turn off one group, so a game can be compared with one
+group off at a time. The scheduler keeps its path array when only the
+96-GRF trial needs it for the parallel read check.
+---
+ src/intel/compiler/jay/jay_from_nir.c         |  7 +++++-
+ src/intel/compiler/jay/jay_lower_send.c       |  2 +-
+ src/intel/compiler/jay/jay_nir_algebraic.py   |  6 ++---
+ .../compiler/jay/jay_opt_postra_vectorize.c   |  2 +-
+ src/intel/compiler/jay/jay_opt_propagate.c    |  2 +-
+ src/intel/compiler/jay/jay_private.h          | 14 +++++++++++
+ src/intel/compiler/jay/jay_schedule.c         |  9 +++++--
+ .../compiler/jay/test/test-optimizer.cpp      | 25 +++++++++++++++++++
+ 8 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index d9c1aa2..be3ca15 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -49,6 +49,11 @@ static const struct debug_named_value jay_debug_options[] = {
+    { "vrtalways",   JAY_DBG_VRTALWAYS,   "Retry, take any lower VRT size that fits" },
+    { "vrtnogeom",   JAY_DBG_VRTNOGEOM,   "Retry at lower VRT sizes, FS and CS only" },
+    { "noxe3opt",    JAY_DBG_NOXE3OPT,    "Disable Xe3 perf experiments from 0028" },
++   { "noxe3fuse",   JAY_DBG_NOXE3FUSE,   "Disable Xe3 shift/pack and logic fusion (0028, 0033)" },
++   { "noxe3desc",   JAY_DBG_NOXE3DESC,   "Disable Xe3 message descriptor reuse (0030)" },
++   { "noxe3fill",   JAY_DBG_NOXE3FILL,   "Disable Xe3 vectorized uniform fills (0031)" },
++   { "noxe3sched",  JAY_DBG_NOXE3SCHED,  "Disable Xe3 critical-path scheduling (0029, 0032)" },
++   { "noxe3vrt",    JAY_DBG_NOXE3VRT,    "Disable the Xe3 96-GRF trial compile (0035, 0036)" },
+    DEBUG_NAMED_VALUE_END
+ };
+ 
+@@ -5255,7 +5260,7 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+     */
+    const struct intel_shader_tune *tune =
+       intel_shader_tune_lookup(prog_data->base.source_hash);
+-   if (!jay_xe3_opt(devinfo->verx10) || vrt_size_limit || nir->info.internal ||
++   if (!jay_xe3_feature(devinfo->verx10, JAY_DBG_NOXE3VRT) || vrt_size_limit || nir->info.internal ||
+        (nir->info.stage != MESA_SHADER_COMPUTE &&
+         nir->info.stage != MESA_SHADER_FRAGMENT) ||
+        (jay_debug & (JAY_DBG_NOOPT | JAY_DBG_NOSCHED | JAY_DBG_SPILL |
+diff --git a/src/intel/compiler/jay/jay_lower_send.c b/src/intel/compiler/jay/jay_lower_send.c
+index e5ef0dc..b40e47a 100644
+--- a/src/intel/compiler/jay/jay_lower_send.c
++++ b/src/intel/compiler/jay/jay_lower_send.c
+@@ -172,7 +172,7 @@ pass(jay_function *func)
+    assert(!addr_desc_imm.size);
+    util_dynarray_fini(&addr_desc_imm);
+ 
+-   if (jay_xe3_opt(func->shader->devinfo->verx10)) {
++   if (jay_xe3_feature(func->shader->devinfo->verx10, JAY_DBG_NOXE3DESC)) {
+       jay_foreach_block(func, block) {
+          reuse_descriptor(block);
+       }
+diff --git a/src/intel/compiler/jay/jay_nir_algebraic.py b/src/intel/compiler/jay/jay_nir_algebraic.py
+index b49f6d2..73fa762 100644
+--- a/src/intel/compiler/jay/jay_nir_algebraic.py
++++ b/src/intel/compiler/jay/jay_nir_algebraic.py
+@@ -54,7 +54,7 @@ for s in range(1, 31):
+         lower_fsign.append((
+             (op, ('ishl(is_used_once)', 'a@32', s),
+              ('iand(is_used_once)', 'b@32', ~mask)),
+-            ('bfi', mask, a, b), 'jay_xe3_opt(verx10)'))
++            ('bfi', mask, a, b), 'jay_xe3_feature(verx10, JAY_DBG_NOXE3FUSE)'))
+ 
+ lower_fsign.extend([
+     # Late multiplication handling
+@@ -87,14 +87,14 @@ for i in range(2, 15):
+     lower_fsign.extend([
+         (('iadd', ('ishl(is_only_used_by_iadd)', 'b@32', i), c),
+          ('imad_32x16_intel', b, 1 << i, c),
+-         'jay_xe3_opt(verx10)' if i == 14 else 'true'),
++         'jay_xe3_feature(verx10, JAY_DBG_NOXE3FUSE)' if i == 14 else 'true'),
+     ])
+ 
+ # 2^15 fits only the unsigned multiplier. Match 15 explicitly, not
+ # the last shift from the signed loop.
+ lower_fsign.extend([
+     (('iadd', ('ishl(is_only_used_by_iadd)', 'b@32', 15), c),
+-     ('umad_32x16_intel', b, 1 << 15, c), 'jay_xe3_opt(verx10)'),
++     ('umad_32x16_intel', b, 1 << 15, c), 'jay_xe3_feature(verx10, JAY_DBG_NOXE3FUSE)'),
+ ])
+ 
+ lower_bool = [
+diff --git a/src/intel/compiler/jay/jay_opt_postra_vectorize.c b/src/intel/compiler/jay/jay_opt_postra_vectorize.c
+index 853aa87..df7d58e 100644
+--- a/src/intel/compiler/jay/jay_opt_postra_vectorize.c
++++ b/src/intel/compiler/jay/jay_opt_postra_vectorize.c
+@@ -49,7 +49,7 @@ reg_in_range(jay_def reg, jay_def base, unsigned n)
+ static bool
+ is_compatible(jay_shader *s, jay_inst **vec, unsigned n, const jay_inst *I)
+ {
+-   bool xe3 = jay_xe3_opt(s->devinfo->verx10);
++   bool xe3 = jay_xe3_feature(s->devinfo->verx10, JAY_DBG_NOXE3FILL);
+    if (xe3 && I->op == JAY_OPCODE_MOV &&
+        (!I->uniform || I->predication || I->saturate ||
+         !jay_is_null(I->cond_flag) || jay_num_values(I->dst) != 1 ||
+diff --git a/src/intel/compiler/jay/jay_opt_propagate.c b/src/intel/compiler/jay/jay_opt_propagate.c
+index 8b6284e..fad628d 100644
+--- a/src/intel/compiler/jay/jay_opt_propagate.c
++++ b/src/intel/compiler/jay/jay_opt_propagate.c
+@@ -455,7 +455,7 @@ propagate_backwards(jay_function *f)
+       }
+    }
+ 
+-   if (jay_xe3_opt(f->shader->devinfo->verx10)) {
++   if (jay_xe3_feature(f->shader->devinfo->verx10, JAY_DBG_NOXE3FUSE)) {
+       jay_foreach_inst_in_func_safe(f, block, I) {
+          if (plain_logic(I))
+             fuse_logic(f, block, I, uses, multiple);
+diff --git a/src/intel/compiler/jay/jay_private.h b/src/intel/compiler/jay/jay_private.h
+index 1fb493c..81ed6a0 100644
+--- a/src/intel/compiler/jay/jay_private.h
++++ b/src/intel/compiler/jay/jay_private.h
+@@ -24,6 +24,11 @@ extern "C" {
+ #define JAY_DBG_VRTALWAYS   BITFIELD_BIT(8)
+ #define JAY_DBG_VRTNOGEOM   BITFIELD_BIT(9)
+ #define JAY_DBG_NOXE3OPT    BITFIELD_BIT(10)
++#define JAY_DBG_NOXE3FUSE   BITFIELD_BIT(11)
++#define JAY_DBG_NOXE3DESC   BITFIELD_BIT(12)
++#define JAY_DBG_NOXE3FILL   BITFIELD_BIT(13)
++#define JAY_DBG_NOXE3SCHED  BITFIELD_BIT(14)
++#define JAY_DBG_NOXE3VRT    BITFIELD_BIT(15)
+ extern int jay_debug;
+ 
+ static inline bool
+@@ -32,6 +37,15 @@ jay_xe3_opt(unsigned verx10)
+    return verx10 == 300 && !(jay_debug & JAY_DBG_NOXE3OPT);
+ }
+ 
++/* One group of the Xe3 experiments: noxe3opt turns off every group, and each
++ * group's own JAY_DEBUG flag turns off only that group.
++ */
++static inline bool
++jay_xe3_feature(unsigned verx10, int flag)
++{
++   return jay_xe3_opt(verx10) && !(jay_debug & flag);
++}
++
+ /* Only trade register space for a material improvement after scheduling.
+  * Keep the ordinary binary on ties, occupancy loss or extra memory traffic.
+  */
+diff --git a/src/intel/compiler/jay/jay_schedule.c b/src/intel/compiler/jay/jay_schedule.c
+index c07c359..3671502 100644
+--- a/src/intel/compiler/jay/jay_schedule.c
++++ b/src/intel/compiler/jay/jay_schedule.c
+@@ -650,7 +650,12 @@ pass(jay_function *f)
+ 
+    sctx.insts = linear_alloc_array(linctx, jay_inst *, nr_inst);
+    sctx.cycle_ready = linear_zalloc_array(linctx, uint32_t, nr_inst);
+-   if (sctx.phase >= POSTSPILL && jay_xe3_opt(f->shader->devinfo->verx10))
++   /* The path array serves the critical-path trials (noxe3sched) and the
++    * parallel read check of the 96-GRF trial (noxe3vrt): keep it for either.
++    */
++   const bool critical = sctx.phase >= POSTSPILL &&
++      jay_xe3_feature(f->shader->devinfo->verx10, JAY_DBG_NOXE3SCHED);
++   if (critical || (sctx.phase == POSTSPILL && f->shader->check_parallel_reads))
+       sctx.path = linear_alloc_array(linctx, uint32_t, nr_inst);
+    sctx.blocks = linear_zalloc_array(linctx, struct sched_block, f->num_blocks);
+    jay_dag_init(&sctx.dag, memctx, nr_inst);
+@@ -738,7 +743,7 @@ pass(jay_function *f)
+              f->shader->check_parallel_reads && !f->shader->parallel_reads)
+             f->shader->parallel_reads = has_parallel_reads(&sctx, info);
+ 
+-         if (count >= 4 && info->latency > count) {
++         if (critical && count >= 4 && info->latency > count) {
+             /* No legal ordering can beat the longest chain or issue count. */
+             unsigned chain = rank_paths(&sctx, info, false);
+             unsigned bound = MAX2(count, chain);
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index f867f90..b7252c2 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -785,6 +785,31 @@ TEST(JayXe3, OptOut)
+    jay_debug = 0;
+ }
+ 
++TEST(JayXe3, GroupOptOut)
++{
++   const int groups[] = { JAY_DBG_NOXE3FUSE, JAY_DBG_NOXE3DESC,
++                          JAY_DBG_NOXE3FILL, JAY_DBG_NOXE3SCHED,
++                          JAY_DBG_NOXE3VRT };
++   for (int flag : groups) {
++      for (int other : groups) {
++         jay_debug = other;
++         EXPECT_EQ(jay_xe3_feature(300, flag), flag != other);
++         EXPECT_FALSE(jay_xe3_feature(200, flag));
++         jay_debug = other | JAY_DBG_NOXE3OPT;
++         EXPECT_FALSE(jay_xe3_feature(300, flag));
++      }
++   }
++
++   /* noxe3fuse turns the shift and pack rules off; the other groups keep them */
++   jay_debug = JAY_DBG_NOXE3FUSE;
++   check_shift(nir_op_iadd, 14, 0, 300, nir_op_iadd);
++   check_shift(nir_op_ior, 8, 255, 300, nir_op_ior);
++   jay_debug = JAY_DBG_NOXE3DESC | JAY_DBG_NOXE3FILL | JAY_DBG_NOXE3SCHED |
++               JAY_DBG_NOXE3VRT;
++   check_shift(nir_op_iadd, 14, 0, 300, nir_op_imad_32x16_intel);
++   jay_debug = 0;
++}
++
+ TEST(JayLogic, SharedOrUnencodable)
+ {
+    for (bool shared : {false, true}) {
+-- 
+2.43.0
+

@@ -474,7 +474,9 @@ jobs:
         run: |
           mkdir clawdeck-perf
           cp mesa/build/src/intel/vulkan/libvulkan_intel.so clawdeck-perf.sh docs/clawdeck-arc-g3-extreme.md clawdeck-perf/
-          grep -aq noxe3opt clawdeck-perf/libvulkan_intel.so
+          for switch in noxe3opt noxe3fuse noxe3desc noxe3fill noxe3sched noxe3vrt; do
+            grep -aq "$switch" clawdeck-perf/libvulkan_intel.so
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: startsWith(matrix.name, 'perf-')
         with:

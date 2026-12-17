@@ -38,6 +38,14 @@ check_driver() {
     [[ -f $1 && ! -L $1 ]] && grep -aFq xess-xmx-perf "$1" && grep -aFq noxe3opt "$1" ||
         die "Missing or incompatible Xe3 performance driver at $1."
 }
+# Builds before patch 0038 have only noxe3opt. Report rather than reject, so they can still be removed.
+switches() {
+    if grep -aFq noxe3vrt "$1"; then
+        echo "JAY_DEBUG switches: noxe3opt noxe3fuse noxe3desc noxe3fill noxe3sched noxe3vrt"
+    else
+        echo "JAY_DEBUG switches: noxe3opt only (an older build; per-group switches need a newer download)"
+    fi
+}
 launch() {
     echo "Enable XMX in ClawDeck. Keep existing wrappers and replace only %command% with:"
     echo "env MESA=$version %command%"
@@ -52,7 +60,7 @@ if [[ -e $dest ]]; then
         echo "Found an untracked driver matching the manual installation guide."
     fi
     case $1 in
-        status) echo "Installed: $dest"; launch; exit 0 ;;
+        status) echo "Installed: $dest"; switches "$dest/$so"; launch; exit 0 ;;
         install) die "Already installed. Run remove before installing another build." ;;
         *)
             # Never recursively delete a package directory or unrelated files.
@@ -79,4 +87,5 @@ sha256sum < "$stage/$so" > "$stage/.clawdeck-perf.sha256"
 mv -Tn "$stage" "$dest"
 [[ ! -d $stage ]] || die "Destination appeared during installation."
 echo "Installed: $dest"
+switches "$dest/$so"
 launch

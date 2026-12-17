@@ -1,6 +1,6 @@
 # The Performance Series for Mesa 26.3.2
 
-This project's 37 patches cover Mesa's Intel Vulkan driver (ANV), its shader compiler Jay, and offline tests. The driver adjusts shader compilation and GPU time slices for D3D12 games that use vkd3d-proton. The Xe3 compiler experiments also apply to other Jay clients. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+This project's 38 patches cover Mesa's Intel Vulkan driver (ANV), its shader compiler Jay, and offline tests. The driver adjusts shader compilation and GPU time slices for D3D12 games that use vkd3d-proton. The Xe3 compiler experiments also apply to other Jay clients. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
 
@@ -99,6 +99,7 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 | The whole series, same driver | `JAY_DEBUG=noxe3opt anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false` (the build then compiles as the unpatched one does with `anv_promote_cbv_to_push_buffers=false`; by itself the unpatched build promotes the constants, as Mesa 26.3.2 does for vkd3d-proton; checked over the offline suite on 26.3.1, see below) |
 | The whole series, by driver | `MESA=stock-26.3.2 %command%`, or `XMX_DRIVER=stock ./install.sh` for the session |
 | The Xe3 experiments only | `JAY_DEBUG=noxe3opt` |
+| One group of the Xe3 experiments (0038) | `JAY_DEBUG=noxe3fuse` (0028, 0033), `noxe3desc` (0030), `noxe3fill` (0031), `noxe3sched` (0029, 0032) or `noxe3vrt` (0035, 0036); combine with commas, e.g. `JAY_DEBUG=noxe3sched,noxe3vrt` |
 | The earlier code generation part | `anv_shader_tune_defaults=false` |
 | One code generation option | `INTEL_SHADER_TUNE=all:<the options to keep>`: the variable replaces the default list. `all:idx:vrtretry` is without `pack`, `all:idx:pack` without `vrtretry`, `all:vrtretry:pack` without `idx`; `INTEL_SHADER_TUNE=off` is none of them |
 | The rule for several colour outputs | `INTEL_JAY_NO_SIMD32_MRT=0` |
@@ -146,6 +147,7 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 | 0028–0034 | Arithmetic, scheduling, descriptor and move optimizations with a shared opt-out | new | Jay on Xe3 |
 | 0035–0036 | Account for grouped waits and try overlapping reads with more registers | new | Eligible Xe3 compute and fragment shaders |
 | 0037 | Offline compiler workloads for the Arc B390 | new | Test builds only |
+| 0038 | A `JAY_DEBUG` switch for each group of 0028–0036; `noxe3opt` still turns them all off | new | Jay on Xe3 |
 
 **Left out of the test series** (11 patches; they stay with the test driver): the consumer hoisting pass (`hoist`: assumes a shader does not read through one view what it writes through another, which cannot be proved from the shader), immediate spill offsets (`spillimm`: only matters when a shader spills, and none does with these defaults), the constant-load cache control and latency knobs, `INTEL_JAY_VRT_MODE`, `INTEL_PUSH_MAX_REGS` (two patches), `INTEL_COARSE_Z_FP32` (undoes a precision fix of Mesa), the stage names of `INTEL_DEBUG=pc`, the narrower image barriers, the skipped depth-stencil state (relies on the hardware keeping state), and the other surface layouts for `vkCmdFillBuffer` (the layer does those clears itself). None of them was in the set that was measured as a whole.
 
