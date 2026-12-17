@@ -1,0 +1,174 @@
+From 6a7314683b9628cc7300e5fd7ccebec51643101c Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:31:42 +0000
+Subject: [PATCH] jay: reuse unchanged Xe3 message descriptors within a block
+
+---
+ src/intel/compiler/jay/jay_lower_send.c       | 59 ++++++++++++++
+ .../compiler/jay/test/test-optimizer.cpp      | 76 +++++++++++++++++++
+ 2 files changed, 135 insertions(+)
+
+diff --git a/src/intel/compiler/jay/jay_lower_send.c b/src/intel/compiler/jay/jay_lower_send.c
+index 2d37bda..6c15ccc 100644
+--- a/src/intel/compiler/jay/jay_lower_send.c
++++ b/src/intel/compiler/jay/jay_lower_send.c
+@@ -105,6 +105,59 @@ lower_send_desc_mlen(jay_function *func,
+    }
+ }
+ 
++/* Descriptor setup is only fully known after PACK_MLEN lowering. Cache
++ * one scalar a0 write per block. A SEND reads a0 without changing it.
++ * The remaining scheduler serializes address accesses, and scoreboarding
++ * still runs after this pass. Do not carry state over indirect accesses.
++ */
++static void
++reuse_descriptor(jay_block *block)
++{
++   jay_inst *last = NULL;
++   jay_foreach_inst_in_block_safe(block, I) {
++      if (jay_is_shuffle_like(I) || I->op == JAY_OPCODE_SCHEDULE_BARRIER) {
++         last = NULL;
++         continue;
++      }
++
++      if (I->dst.file != J_ADDRESS) {
++         /* Invalidate on partial writes and on vector writes spanning
++          * the descriptor source, including a SEND response.
++          */
++         if (last && last->src[0].file == UGPR && I->dst.file == UGPR &&
++             last->src[0].reg >= I->dst.reg &&
++             last->src[0].reg < I->dst.reg + jay_num_values(I->dst))
++            last = NULL;
++         continue;
++      }
++
++      if (!I->uniform || I->predication || I->saturate ||
++          !jay_is_null(I->cond_flag) || I->type != JAY_TYPE_U32 ||
++          jay_num_values(I->dst) != 1 || I->dst.hi ||
++          !(I->op == JAY_OPCODE_MOV ||
++            (I->op == JAY_OPCODE_OR && jay_is_imm(I->src[1]) &&
++             !I->src[1].negate && !I->src[1].abs)) ||
++          !(jay_is_imm(I->src[0]) ||
++            (I->src[0].file == UGPR && jay_num_values(I->src[0]) == 1)) ||
++          I->src[0].negate || I->src[0].abs || I->src[0].hi) {
++         last = NULL;
++         continue;
++      }
++
++      if (last && last->op == I->op && last->dst.reg == I->dst.reg &&
++          last->src[0].file == I->src[0].file &&
++          (jay_is_imm(I->src[0]) ?
++              jay_as_uint(last->src[0]) == jay_as_uint(I->src[0]) :
++              last->src[0].reg == I->src[0].reg) &&
++          (I->op == JAY_OPCODE_MOV ||
++           jay_as_uint(last->src[1]) == jay_as_uint(I->src[1]))) {
++         jay_remove_instruction(I);
++      } else {
++         last = I;
++      }
++   }
++}
++
+ static void
+ pass(jay_function *func)
+ {
+@@ -118,6 +171,12 @@ pass(jay_function *func)
+ 
+    assert(!addr_desc_imm.size);
+    util_dynarray_fini(&addr_desc_imm);
++
++   if (func->shader->devinfo->verx10 == 300) {
++      jay_foreach_block(func, block) {
++         reuse_descriptor(block);
++      }
++   }
+ }
+ 
+ JAY_DEFINE_FUNCTION_PASS(jay_lower_send, pass)
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index bf5173a..9e1e57a 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -542,3 +542,79 @@ TEST(JaySchedule, StartSamplerBeforeShorterChain)
+    EXPECT_EQ(count, 4u);
+    ralloc_free(ctx);
+ }
++
++TEST(JaySend, ReuseBindlessDescriptor)
++{
++   for (unsigned ver : {20u, 30u}) {
++      void *ctx = ralloc_context(NULL);
++      jay_builder *b = jay_test_builder(ctx);
++      auto *s = b->shader;
++      auto *dev = const_cast<intel_device_info *>(s->devinfo);
++      dev->ver = ver;
++      dev->verx10 = ver * 10;
++      s->post_ra = true;
++      auto a = jay_bare_reg(J_ADDRESS, 0);
++      auto u = jay_bare_reg(UGPR, 5);
++      for (unsigned i = 0; i < 8; ++i) {
++         if (i == 4)
++            jay_MOV(b, u, jay_imm(128));
++         jay_MOV(b, a, u);
++         auto *read = jay_alloc_inst(b, JAY_OPCODE_SEND, 4, sizeof(jay_send_info));
++         read->type = JAY_TYPE_U32;
++         read->dst = jay_bare_reg(GPR, i + 1);
++         read->src[1] = a;
++         read->src[2] = jay_bare_reg(GPR, 0);
++         jay_set_send_type_0(read, JAY_TYPE_U32);
++         jay_set_send_type_1(read, JAY_TYPE_U32);
++         jay_set_send_sfid(read, GEN_SFID_UGM);
++         jay_set_send_bindless(read, true);
++         jay_builder_insert(b, read);
++      }
++      jay_lower_send(s);
++      unsigned writes = 0, sends = 0;
++      jay_foreach_function(s, f) {
++         jay_foreach_inst_in_func(f, block, I) {
++            if (I->dst.file == J_ADDRESS)
++               writes++;
++            if (I->op == JAY_OPCODE_SEND) {
++               EXPECT_EQ(writes, ver == 30 ? 1 + sends / 4 : sends + 1);
++               sends++;
++            }
++         }
++      }
++      EXPECT_EQ(sends, 8u);
++      ralloc_free(ctx);
++   }
++}
++
++TEST(JaySend, DescriptorClobbers)
++{
++   void *ctx = ralloc_context(NULL);
++   jay_builder *b = jay_test_builder(ctx);
++   auto *s = b->shader;
++   auto *dev = const_cast<intel_device_info *>(s->devinfo);
++   dev->ver = 30;
++   dev->verx10 = 300;
++   s->post_ra = true;
++   auto a = jay_bare_reg(J_ADDRESS, 0);
++   auto u = jay_bare_reg(UGPR, 5);
++   jay_OR(b, JAY_TYPE_U32, a, u, 1);
++   jay_OR(b, JAY_TYPE_U32, a, u, 1);
++   jay_OR(b, JAY_TYPE_U32, a, u, 2);
++   jay_MOV(b, jay_bare_regs(UGPR, 4, 2), jay_bare_regs(UGPR, 8, 2));
++   jay_OR(b, JAY_TYPE_U32, a, u, 2);
++   jay_MOV(b, a, 16);
++   jay_MOV(b, a, 16);
++   jay_MOV(b, a, 32);
++   jay_MOV(b, jay_bare_reg(J_ADDRESS, 2), 32);
++   jay_MOV(b, a, 32);
++   jay_lower_send(s);
++   unsigned writes = 0;
++   jay_foreach_function(s, f) {
++      jay_foreach_inst_in_func(f, block, I) {
++         writes += I->dst.file == J_ADDRESS;
++      }
++   }
++   EXPECT_EQ(writes, 7u);
++   ralloc_free(ctx);
++}
+-- 
+2.43.0
+

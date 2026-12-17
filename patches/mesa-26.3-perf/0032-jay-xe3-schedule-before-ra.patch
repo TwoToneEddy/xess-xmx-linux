@@ -1,0 +1,113 @@
+From 5d155141178efcf683bbf092fceb1201f8c2099e Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:34:24 +0000
+Subject: [PATCH] jay: consider critical paths within Xe3 pre-allocation
+ register budgets
+
+---
+ src/intel/compiler/jay/jay_schedule.c         |  9 ++-
+ .../compiler/jay/test/test-optimizer.cpp      | 58 +++++++++++++++++++
+ 2 files changed, 64 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_schedule.c b/src/intel/compiler/jay/jay_schedule.c
+index f2b77bd..c122127 100644
+--- a/src/intel/compiler/jay/jay_schedule.c
++++ b/src/intel/compiler/jay/jay_schedule.c
+@@ -616,7 +616,7 @@ pass(jay_function *f)
+ 
+    sctx.insts = linear_alloc_array(linctx, jay_inst *, nr_inst);
+    sctx.cycle_ready = linear_zalloc_array(linctx, uint32_t, nr_inst);
+-   if (sctx.phase >= POSTRA && f->shader->devinfo->verx10 == 300)
++   if (sctx.phase >= POSTSPILL && f->shader->devinfo->verx10 == 300)
+       sctx.path = linear_alloc_array(linctx, uint32_t, nr_inst);
+    sctx.blocks = linear_zalloc_array(linctx, struct sched_block, f->num_blocks);
+    jay_dag_init(&sctx.dag, memctx, nr_inst);
+@@ -690,14 +690,17 @@ pass(jay_function *f)
+          }
+       } else {
+          schedule_block(block, &sctx, memctx, LATENCY);
++      }
+ 
++      if (sctx.path) {
+          /* Keep the ordinary candidate. Only spend extra compile time on
+           * blocks with stalls, and stop at one issue per cycle. Each trial
+-          * uses the same physical hazards and must strictly beat the best.
++          * must strictly beat the best. Before RA, schedule_block also
++          * checks the register budget for every file in both directions.
+           */
+          struct sched_block *info = &sctx.blocks[block->index];
+          unsigned count = info->last + 1 - info->first;
+-         if (sctx.path && count >= 4 && info->latency > count) {
++         if (count >= 4 && info->latency > count) {
+             /* No legal ordering can beat the longest chain or issue count. */
+             unsigned chain = rank_paths(&sctx, info, false);
+             unsigned bound = MAX2(count, chain);
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index 0577ba1..d6f8244 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -658,3 +658,61 @@ TEST(JayVector, UniformFills)
+    EXPECT_EQ(count, ARRAY_SIZE(widths));
+    ralloc_free(ctx);
+ }
++
++/* Before allocation the same independent chains can compete for a
++ * limited set of registers. Recompute peak demand after each trial.
++ */
++TEST(JaySchedule, BeforeAllocation)
++{
++   unsigned wins = 0;
++   unsigned totals[2] = {};
++   for (unsigned seed = 1; seed <= 128; ++seed) {
++      unsigned cycles[2] = {};
++      for (unsigned variant = 0; variant < 2; ++variant) {
++         void *ctx = ralloc_context(NULL);
++         jay_builder *b = jay_test_builder(ctx);
++         auto *s = b->shader;
++         auto *dev = const_cast<intel_device_info *>(s->devinfo);
++         dev->ver = variant ? 30 : 20;
++         dev->verx10 = 10 * dev->ver;
++         s->partition.units_x16[0] = 16;
++         s->num_regs[GPR] = 10;
++         unsigned state = seed;
++         jay_def chains[8];
++         for (auto &x : chains) {
++            state = state * 1664525u + 1013904223u;
++            x = jay_alloc_def(b, GPR, 1);
++            jay_MOV(b, x, jay_imm(state));
++            for (unsigned j = 0; j < ((state >> 16) & 7); j++)
++               x = jay_ADD_u32(b, x, 1);
++         }
++         for (unsigned i = 1; i < 8; i++)
++            chains[0] = jay_ADD_u32(b, chains[0], chains[i]);
++         jay_schedule(s);
++         jay_compute_liveness(b->func);
++         jay_calculate_last_use(b->func);
++         jay_calculate_register_demands(b->func);
++         unsigned ready[128] = {};
++         unsigned cycle = 0;
++         jay_foreach_block(b->func, block) {
++            EXPECT_LE(block->demand_max[GPR], s->num_regs[GPR]);
++            jay_foreach_inst_in_block(block, I) {
++               jay_foreach_ssa_src(I, src) {
++                  unsigned index = jay_index(I->src[src]);
++                  ASSERT_NE(ready[index], 0u);
++                  cycle = MAX2(cycle, ready[index]);
++               }
++               ready[jay_index(I->dst)] = cycle + jay_latency(s, I, true);
++               cycle++;
++            }
++         }
++         cycles[variant] = cycle;
++         totals[variant] += cycle;
++         ralloc_free(ctx);
++      }
++      EXPECT_LE(cycles[1], cycles[0]);
++      wins += cycles[1] < cycles[0];
++   }
++   EXPECT_GT(wins, 0u);
++   printf("Before RA: %u wins, cycles %u -> %u\n", wins, totals[0], totals[1]);
++}
+-- 
+2.43.0
+

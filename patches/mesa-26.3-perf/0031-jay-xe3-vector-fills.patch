@@ -1,0 +1,131 @@
+From b996ad4373b1f50cd0f683eef263461daf3aa419 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:32:50 +0000
+Subject: [PATCH] jay: vectorize repeated Xe3 uniform register fills
+
+---
+ .../compiler/jay/jay_opt_postra_vectorize.c   | 38 ++++++++++++++++--
+ .../compiler/jay/test/test-optimizer.cpp      | 40 +++++++++++++++++++
+ 2 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_opt_postra_vectorize.c b/src/intel/compiler/jay/jay_opt_postra_vectorize.c
+index 32a4d55..a066c61 100644
+--- a/src/intel/compiler/jay/jay_opt_postra_vectorize.c
++++ b/src/intel/compiler/jay/jay_opt_postra_vectorize.c
+@@ -12,12 +12,16 @@ vectorize(jay_function *f, jay_inst **vec, unsigned n)
+    if (n > 1) {
+       jay_builder b = jay_init_builder(f, jay_before_inst(vec[0]));
+ 
++      bool broadcast = jay_is_imm(vec[0]->src[0]) ||
++                       vec[0]->src[0].reg == vec[1]->src[0].reg;
+       unsigned i = 0;
+       while (i < n) {
+          unsigned simd = 1 << util_logbase2(n - i);
+          jay_inst *clone = jay_clone_inst(&b, vec[0], vec[0]->num_srcs);
+          clone->dst = jay_bare_regs(UGPR, vec[0]->dst.reg + i, simd);
+-         clone->src[0] = jay_bare_regs(UGPR, vec[0]->src[0].reg + i, simd);
++         /* A scalar source broadcasts across the wider destination. */
++         if (!broadcast)
++            clone->src[0] = jay_bare_regs(UGPR, vec[0]->src[0].reg + i, simd);
+          jay_builder_insert(&b, clone);
+          i += simd;
+       }
+@@ -44,9 +48,18 @@ reg_in_range(jay_def reg, jay_def base, unsigned n)
+ static bool
+ is_compatible(jay_shader *s, jay_inst **vec, unsigned n, const jay_inst *I)
+ {
++   bool xe3 = s->devinfo->verx10 == 300;
++   if (xe3 && I->op == JAY_OPCODE_MOV &&
++       (!I->uniform || I->predication || I->saturate ||
++        !jay_is_null(I->cond_flag) || jay_num_values(I->dst) != 1 ||
++        I->dst.hi || I->src[0].hi || I->src[0].abs || I->src[0].negate ||
++        jay_num_values(I->src[0]) > 1))
++      return false;
++
+    /* If we're not vectorizable, don't vectorize with anything */
+    if (!((I->op == JAY_OPCODE_MOV && I->type == JAY_TYPE_U32) &&
+-         (I->dst.file == UGPR && I->src[0].file == UGPR))) {
++         I->dst.file == UGPR &&
++         (I->src[0].file == UGPR || (xe3 && jay_is_imm(I->src[0]))))) {
+       return false;
+    }
+ 
+@@ -64,8 +77,25 @@ is_compatible(jay_shader *s, jay_inst **vec, unsigned n, const jay_inst *I)
+     * the source/destination regions.
+     */
+    unsigned ugpr_per_grf_log2 = util_logbase2(jay_ugpr_per_grf(s));
+-   return compatible_regs(I->dst, vec[0]->dst, n, ugpr_per_grf_log2) &&
+-          compatible_regs(I->src[0], vec[0]->src[0], n, ugpr_per_grf_log2) &&
++   if (!compatible_regs(I->dst, vec[0]->dst, n, ugpr_per_grf_log2) ||
++       I->src[0].file != vec[0]->src[0].file)
++      return false;
++
++   if (jay_is_imm(I->src[0]))
++      return jay_as_uint(I->src[0]) == jay_as_uint(vec[0]->src[0]);
++
++   /* Select a broadcast or a contiguous copy with the second move.
++    * Do not change modes mid-run or overwrite the broadcast source.
++    */
++   if (xe3) {
++      bool broadcast = I->src[0].reg == vec[0]->src[0].reg;
++      if (n > 1 && broadcast != (vec[1]->src[0].reg == vec[0]->src[0].reg))
++         return false;
++      if (broadcast)
++         return !reg_in_range(I->src[0], vec[0]->dst, n + 1);
++   }
++
++   return compatible_regs(I->src[0], vec[0]->src[0], n, ugpr_per_grf_log2) &&
+           !reg_in_range(I->dst, vec[0]->dst, n) &&
+           !reg_in_range(I->src[0], vec[0]->dst, n) &&
+           !reg_in_range(I->dst, vec[0]->src[0], n) &&
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index 9e1e57a..0577ba1 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -618,3 +618,43 @@ TEST(JaySend, DescriptorClobbers)
+    EXPECT_EQ(writes, 7u);
+    ralloc_free(ctx);
+ }
++
++TEST(JayVector, UniformFills)
++{
++   void *ctx = ralloc_context(NULL);
++   jay_builder *b = jay_test_builder(ctx);
++   auto *s = b->shader;
++   auto *dev = const_cast<intel_device_info *>(s->devinfo);
++   dev->ver = 30;
++   dev->verx10 = 300;
++   s->post_ra = true;
++   auto u = [](unsigned i) { return jay_bare_reg(UGPR, i); };
++   for (unsigned i = 0; i < 8; i++)
++      jay_MOV(b, u(i), 0);
++   for (unsigned i = 8; i < 14; i++)
++      jay_MOV(b, u(i), u(32));
++   jay_MOV(b, u(14), u(38));
++   jay_MOV(b, u(15), u(39));
++   jay_MOV(b, u(16), u(40));
++   jay_MOV(b, u(17), 1);
++   jay_MOV(b, u(18), 2);
++   jay_opt_postra_vectorize(s);
++   const unsigned widths[] = {8, 4, 2, 2, 1, 1, 1};
++   unsigned count = 0, dst = 0;
++   jay_foreach_function(s, f) {
++      jay_foreach_inst_in_func(f, block, I) {
++         ASSERT_LT(count, ARRAY_SIZE(widths));
++         EXPECT_EQ(I->dst.reg, dst);
++         EXPECT_EQ(jay_simd_width_logical(s, I), widths[count]);
++         if (dst < 8 || dst >= 17) {
++            EXPECT_EQ(jay_as_uint(I->src[0]), dst < 8 ? 0u : dst - 16);
++         } else {
++            EXPECT_EQ(I->src[0].reg, dst < 14 ? 32u : dst + 24);
++            EXPECT_EQ(jay_num_values(I->src[0]), dst == 14 ? 2u : 1u);
++         }
++         dst += widths[count++];
++      }
++   }
++   EXPECT_EQ(count, ARRAY_SIZE(widths));
++   ralloc_free(ctx);
++}
+-- 
+2.43.0
+

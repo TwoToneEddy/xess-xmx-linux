@@ -1,0 +1,184 @@
+From 06250bb2374a1576512a4296743b0427338f6531 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:36:03 +0000
+Subject: [PATCH] jay: combine nearby Xe3 bitwise instructions with Boolean
+ functions
+
+---
+ src/intel/compiler/jay/jay_opt_propagate.c    | 82 +++++++++++++++++++
+ .../compiler/jay/test/test-optimizer.cpp      | 55 +++++++++++++
+ 2 files changed, 137 insertions(+)
+
+diff --git a/src/intel/compiler/jay/jay_opt_propagate.c b/src/intel/compiler/jay/jay_opt_propagate.c
+index f063fac..4c97f03 100644
+--- a/src/intel/compiler/jay/jay_opt_propagate.c
++++ b/src/intel/compiler/jay/jay_opt_propagate.c
+@@ -8,6 +8,7 @@
+ #include "util/lut.h"
+ #include "jay_builder.h"
+ #include "jay_ir.h"
++#include "jay_builder_opcodes.h"
+ #include "jay_opcodes.h"
+ #include "jay_private.h"
+ 
+@@ -322,6 +323,80 @@ fuse_flag_op(jay_function *f, jay_inst *I, jay_inst *use, BITSET_WORD *defined)
+    return true;
+ }
+ 
++/* Fuse two nearby single-result logic operations into one Boolean function.
++ * Keep the producer in the same block and bound the extra source lifetime.
++ * Restrict this to plain dword operations without flag side effects.
++ */
++static bool
++plain_logic(const jay_inst *I)
++{
++   return (I->op == JAY_OPCODE_AND || I->op == JAY_OPCODE_OR ||
++           I->op == JAY_OPCODE_XOR) &&
++          I->type == JAY_TYPE_U32 && !jay_uses_flag(I) && !I->saturate &&
++          I->dst.file == GPR && jay_num_values(I->dst) == 1 &&
++          !I->src[0].abs && !I->src[1].abs;
++}
++
++static util_lut3
++logic_table(enum jay_opcode op, util_lut3 x, util_lut3 y)
++{
++   return op == JAY_OPCODE_AND ? (x & y) :
++          op == JAY_OPCODE_OR ? (x | y) : (x ^ y);
++}
++
++static void
++fuse_logic(jay_function *f, jay_block *block, jay_inst *I,
++           jay_inst **uses, BITSET_WORD *multiple)
++{
++   struct list_head *link = I->link.prev;
++   for (unsigned n = 0; n < 8 && link != &block->instructions;
++        ++n, link = link->prev) {
++      jay_inst *def = list_entry(link, jay_inst, link);
++      if (!plain_logic(def))
++         continue;
++
++      unsigned idx = jay_index(def->dst);
++      if (uses[idx] != I || BITSET_TEST(multiple, idx))
++         continue;
++
++      unsigned k = I->src[0].file == GPR && jay_index(I->src[0]) == idx ? 0 : 1;
++      if (I->src[k].file != GPR || jay_index(I->src[k]) != idx)
++         continue;
++
++      jay_def src[] = {def->src[0], def->src[1], I->src[1 - k]};
++      util_lut3 inner = logic_table(def->op, UTIL_LUT3(a), UTIL_LUT3(b));
++      if (I->src[k].negate)
++         inner = util_lut3_invert(inner);
++      util_lut3 table = logic_table(I->op, inner, UTIL_LUT3(c));
++
++      /* Avoid materializing constants just to enable the fusion. */
++      unsigned imm = 3;
++      for (unsigned i = 0; i < 3; i++) {
++         if (jay_is_imm(src[i])) {
++            if (imm != 3 || jay_as_uint(src[i]) > UINT16_MAX)
++               return;
++            imm = i;
++         } else if (src[i].file != GPR || jay_num_values(src[i]) != 1) {
++            return;
++         }
++         if (src[i].negate) {
++            table = util_lut3_invert_source(table, i);
++            src[i].negate = false;
++         }
++      }
++      if (imm == 1) {
++         SWAP(src[0], src[1]);
++         table = util_lut3_swap_sources(table, 0, 1);
++      }
++
++      jay_builder b = jay_init_builder(f, jay_before_inst(I));
++      jay_BFN(&b, JAY_TYPE_U32, I->dst, src[0], src[1], src[2], table);
++      jay_remove_instruction(I);
++      /* The ordinary dead-code pass removes the single-use producer. */
++      return;
++   }
++}
++
+ static void
+ propagate_backwards(jay_function *f)
+ {
+@@ -380,6 +455,13 @@ propagate_backwards(jay_function *f)
+       }
+    }
+ 
++   if (f->shader->devinfo->verx10 == 300) {
++      jay_foreach_inst_in_func_safe(f, block, I) {
++         if (plain_logic(I))
++            fuse_logic(f, block, I, uses, multiple);
++      }
++   }
++
+    free(defined);
+    free(multiple);
+    free(uses);
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index d6f8244..e5b2112 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -716,3 +716,58 @@ TEST(JaySchedule, BeforeAllocation)
+    EXPECT_GT(wins, 0u);
+    printf("Before RA: %u wins, cycles %u -> %u\n", wins, totals[0], totals[1]);
+ }
++
++TEST(JayLogic, TruthTables)
++{
++   auto emit = [](jay_builder *b, unsigned op, jay_def x, jay_def y) {
++      return op == 0 ? jay_AND_u32(b, x, y) :
++             op == 1 ? jay_OR_u32(b, x, y) : jay_XOR_u32(b, x, y);
++   };
++   auto eval = [](unsigned op, bool x, bool y) {
++      return op == 0 ? x && y : op == 1 ? x || y : x != y;
++   };
++   for (unsigned pair = 0; pair < 9; ++pair) {
++      for (unsigned flags = 0; flags < 64; ++flags) {
++         void *ctx = ralloc_context(NULL);
++         jay_builder *b = jay_test_builder(ctx);
++         auto *dev = const_cast<intel_device_info *>(b->shader->devinfo);
++         dev->ver = 30;
++         dev->verx10 = 300;
++         jay_def x = jay_scalar(GPR, 1);
++         jay_def y = flags & 32 ? jay_imm(1) : jay_scalar(GPR, 2);
++         jay_def z = jay_scalar(GPR, 3);
++         x.negate = flags & 1;
++         y.negate = !!(flags & 2);
++         z.negate = !!(flags & 4);
++         auto t = emit(b, pair / 3, x, y);
++         t.negate = !!(flags & 8);
++         auto result = flags & 16 ? emit(b, pair % 3, z, t) :
++                                    emit(b, pair % 3, t, z);
++         jay_UNIT_TEST_u32(b, result);
++         jay_opt_propagate_backwards(b->shader);
++         jay_opt_dead_code(b->shader);
++         unsigned fused = 0;
++         jay_foreach_inst_in_func(b->func, block, I) {
++            if (I->op != JAY_OPCODE_BFN)
++               continue;
++            fused++;
++            EXPECT_EQ(jay_index(I->dst), jay_index(result));
++            for (unsigned bits = 0; bits < 8; ++bits) {
++               bool a = !!(bits & 1) != x.negate;
++               bool bval = !!(bits & 2) != y.negate;
++               bool c = !!(bits & 4) != z.negate;
++               bool tmp = eval(pair / 3, a, bval) != t.negate;
++               unsigned index = 0;
++               for (unsigned i = 0; i < 3; ++i) {
++                  EXPECT_FALSE(I->src[i].negate);
++                  unsigned bit = jay_is_imm(I->src[i]) ? 1 : jay_index(I->src[i]) - 1;
++                  index |= ((bits >> bit) & 1u) << i;
++               }
++               EXPECT_EQ((jay_bfn_ctrl(I) >> index) & 1u, eval(pair % 3, tmp, c));
++            }
++         }
++         EXPECT_EQ(fused, 1u);
++         ralloc_free(ctx);
++      }
++   }
++}
+-- 
+2.43.0
+

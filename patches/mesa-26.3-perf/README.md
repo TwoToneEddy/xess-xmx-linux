@@ -1,6 +1,6 @@
 # The Performance Series for Mesa 26.3.2
 
-The 29 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+The 34 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
 
@@ -14,11 +14,23 @@ These rules apply to all Jay clients on Xe3 (`verx10 == 300`), independently of 
 
 After register allocation, Jay normally picks the earliest available instruction and breaks ties by list order. On Xe3 (`verx10 == 300`), the perf driver also tries breaking ties by the length of the remaining dependency chain, first scheduling forwards and then backwards. This can start a texture read early enough to overlap it with independent arithmetic. Both trials follow the existing register and side-effect dependencies. Each must strictly reduce modeled issue cycles to replace the best schedule so far. Trials stop once the block reaches its issue or dependency lower bound. The extra work can increase shader compilation time. All Jay applications on that generation get this change.
 
-On Mesa 26.3.1, all 24 Jay tests passed. The `JaySchedule.RegisterReuse` test generates 512 blocks of 64 SIMD32 integer adds with register reuse. Its control uses the unchanged Xe2 scheduling policy with the same add latencies. A separate run linking the original Xe3 scheduler as the control reproduced the same totals. Modeled issue cycles fell from 114,470 to 111,267 (2.8%). 502 blocks improved, 10 tied, and all final register values matched. Separate tests exercise a sampler read and a dependent pair of adds. These synthetic results measure instruction ordering within blocks. They cannot predict GPU frame time or shader compilation cost in a game.
+On Mesa 26.3.1, all 24 Jay tests passed. The `JaySchedule.RegisterReuse` test generates 512 blocks of 64 SIMD32 integer adds with register reuse. The current test uses the Xe3 scheduler with and without the additional trials. A separate run linking the original Xe3 scheduler as the control reproduced the same totals. Modeled issue cycles fell from 114,470 to 111,267 (2.8%). 502 blocks improved, 10 tied, and all final register values matched. Separate tests exercise a sampler read and a dependent pair of adds. These synthetic results measure instruction ordering within blocks. They cannot predict GPU frame time or shader compilation cost in a game.
 
-### Comparing builds
+## Additional Xe3 experiments (0030–0034)
 
-On Arc G3 Extreme, compare perf builds ending at 0027, 0028 and 0029 to isolate each change. Record cold shader compilation time separately. Use separate warmed shader caches, a fixed power limit and resolution, and the same replay with frame generation and frame caps off. Alternate runs and compare GPU time, median frame time and 1% lows. Check matching captures for rendering differences.
+| Patch | Change | Local check |
+|---|---|---|
+| 0030 | Reuse a scalar message descriptor in a block while its value and source remain valid. | Eight bindless reads with a source update needed two address writes. All eight reads remained. |
+| 0031 | Broadcast a repeated immediate or scalar source to consecutive uniform registers within one physical register. | Eight zero fills became one SIMD8 move. Tests also cover mixed copy modes and register boundaries. |
+| 0032 | Try critical-path ordering before allocation, subject to the existing per-file register limits. | 85 of 128 generated blocks improved. Total modeled cycles fell from 20,955 to 20,822. |
+| 0033 | Fuse nearby AND, OR and XOR pairs into one three-input Boolean instruction when the intermediate has a single use. | 4,608 truth-table checks plus shared and oversized constant cases. |
+| 0034 | Add `JAY_DEBUG=noxe3opt` to disable 0028–0033 together. | The scheduler tests compare both paths on Xe3. Patch 0008 already includes this variable in the shader cache key. |
+
+All 31 Jay tests passed in a local Mesa 26.3.1 compiler build. CI runs them in the perf job on the pinned release. These synthetic tests do not establish a game FPS gain. Extra scheduling work can increase compilation time, and the final machine code can still perform worse on hardware.
+
+### Comparing the Xe3 changes
+
+On Arc G3 Extreme, use the same perf driver for both runs. Use `JAY_DEBUG=noxe3opt %command%` as the baseline and remove that flag for the candidate. Keep resolution, quality, upscaling and power settings identical. Disable frame generation and frame caps. Alternate at least five pairs of runs through the same benchmark. A 15% rendered FPS gain requires mean frame time to fall to at most 1/1.15 (86.96%) of baseline for the same workload. Record cold shader compilation time separately. Warm both shader caches. Compare GPU time, mean frame time and 1% lows. Check matching captures for rendering differences.
 
 ## What Is On Without a Switch
 
@@ -45,9 +57,10 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 
 | To turn off | Set |
 |---|---|
-| The whole series, same driver | `anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false` (the build then compiles as the unpatched one does with `anv_promote_cbv_to_push_buffers=false`; by itself the unpatched build promotes the constants, as Mesa 26.3.2 does for vkd3d-proton; checked over the offline suite on 26.3.1, see below) |
+| The whole series, same driver | `JAY_DEBUG=noxe3opt anv_shader_tune_defaults=false anv_promote_cbv_to_push_buffers=false` (the build then compiles as the unpatched one does with `anv_promote_cbv_to_push_buffers=false`; by itself the unpatched build promotes the constants, as Mesa 26.3.2 does for vkd3d-proton; checked over the offline suite on 26.3.1, see below) |
 | The whole series, by driver | `MESA=stock-26.3.2 %command%`, or `XMX_DRIVER=stock ./install.sh` for the session |
-| The code generation part | `anv_shader_tune_defaults=false` |
+| The Xe3 experiments only | `JAY_DEBUG=noxe3opt` |
+| The earlier code generation part | `anv_shader_tune_defaults=false` |
 | One code generation option | `INTEL_SHADER_TUNE=all:<the options to keep>`: the variable replaces the default list. `all:idx:vrtretry` is without `pack`, `all:idx:pack` without `vrtretry`, `all:vrtretry:pack` without `idx`; `INTEL_SHADER_TUNE=off` is none of them |
 | The rule for several colour outputs | `INTEL_JAY_NO_SIMD32_MRT=0` |
 | The constants part | `anv_promote_cbv_to_push_buffers=false` (the four `anv_push_pointer_*` options follow it, patch 0025) |
@@ -109,7 +122,7 @@ The series does the last two by default only where the device's VM has a scratch
 **Offline** (no GPU: Mesa's no-op DRM shim as a Panther Lake device; 1888 pipelines of one game, compiled through `VK_KHR_pipeline_executable_properties`; "the same code" = the same executables, and no difference in statistics, assembly, final NIR or push map):
 
 * Nothing set compiles the same code as the test series with the measured set in its environment (3741 executables), with SteamOS's driconf files, with Mesa 26.3.1's own, and with none. Release builds of both give the same shader dumps.
-* The two switches of the first row of "Switches" give the code of Mesa 26.3.1 without the series (3974 executables), in the three driconf states and as a release build against the release build of the unpatched recipe. So do `INTEL_DEBUG=no-jay`, engine `DXVK` and any other engine name.
+* Before 0028, the two driconf switches in the first row of "Switches" give the code of Mesa 26.3.1 without the series (3974 executables), in the three driconf states and as a release build against the release build of the unpatched recipe. So do `INTEL_DEBUG=no-jay`, engine `DXVK` and any other engine name.
 * Each part switched off by itself equals the test series with that part off.
 * Against Mesa without the series, the defaults remove 5.1% of the instructions of the suite; 2722 executables have fewer send instructions (the constant loads that are pushed or merged) and 1 has more; 142 executables run on more threads per EU and none on fewer; none spills; 233 SIMD32 fragment variants are gone. The suite takes 11% more CPU time to compile: 73.7 s against 66.5 s of user time, release builds of the two recipes, three runs each (the harness's start of 1888 processes included).
 * Each switch setting has a cache identity of its own.
