@@ -424,8 +424,9 @@ jobs:
       - name: Jay compiler tests
         if: startsWith(matrix.name, 'perf-')
         run: |
-          ninja -C mesa/build src/intel/compiler/jay/jay_tests
+          ninja -C mesa/build src/intel/compiler/jay/jay_tests src/intel/compiler/jay/jay_xe3_workloads
           mesa/build/src/intel/compiler/jay/jay_tests
+          python3 tools/compare-jay.py mesa/build/src/intel/compiler/jay/jay_xe3_workloads
       - name: the driver carries its own driconf defaults and reads none of the system's (/usr/share/drirc.d)
         run: |
           # src/util/xmlconfig.c is compiled one way or the other. With the defaults compiled in, the driver holds the

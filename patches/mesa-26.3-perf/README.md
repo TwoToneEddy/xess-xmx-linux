@@ -1,6 +1,6 @@
 # The Performance Series for Mesa 26.3.2
 
-The 34 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+This project's 37 patches cover Mesa's Intel Vulkan driver (ANV), its shader compiler Jay, and offline tests. The driver adjusts shader compilation and GPU time slices for D3D12 games that use vkd3d-proton. The Xe3 compiler experiments also apply to other Jay clients. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
 
@@ -28,6 +28,44 @@ On Mesa 26.3.1, all 24 Jay tests passed. The `JaySchedule.RegisterReuse` test ge
 
 All 31 Jay tests passed in a local Mesa 26.3.1 compiler build. CI runs them in the perf job on the pinned release. These synthetic tests do not establish a game FPS gain. Extra scheduling work can increase compilation time, and the final machine code can still perform worse on hardware.
 
+## Xe3 register allocation and offline tests (0035–0037)
+
+On Xe3, Jay can use 32, 64 or 96 general-purpose registers per thread and still allow ten threads per execution unit. A small allocation can force independent memory reads to wait for the same registers. Patch 0036 tries 96 registers for compute and fragment shaders when all of the following hold.
+
+* The original allocation uses 32 or 64 registers with no spills or fills.
+* One block has at least four reorderable reads from the sampler, typed memory or global memory. The scheduling graph must show that at least two of them can overlap.
+* The shader takes at least 350 modeled cycles with grouped waits included. This skips short shaders where there is little room to hide a second cache miss.
+
+Both candidates use the same lowered NIR and SIMD width. Jay keeps the original unless the trial preserves thread capacity, avoids spills and fills, adds no sends and does no worse in the original cycle model. Patch 0035 also accounts for waits on multiple scoreboard tokens (`sync.allrd` and `sync.allwr`). In this second model the trial must save at least 5% of cycles. Up to 3% more instructions are allowed only if it saves at least 25%. Jay keeps each binary with its own program data, including constant offsets and relocations. Internal shaders, explicit register or thread limits, smaller-file retries and `JAY_DEBUG=noxe3opt` skip the trial.
+
+### Offline results on Mesa 26.3.2
+
+Patch 0037 builds a test program for Panther Lake (Arc B390, PCI ID `0xb080`). It compiles synthetic NIR to machine code for SIMD16 and SIMD32. The six workloads cover weighted buffer reads, depth reduction, a four-channel blur, light attenuation, pointer chasing and integer hashing. The extended set changes the iteration counts, buffer spacing and texture coordinates. Two extra checks exercise automatic SIMD selection and constant placement outside the totals.
+
+The baseline is the perf driver on commit `0c5b026` through patch 0027. The candidate includes 0028–0037. The table uses Jay's original cycle counter for both. Each shader contributes once to the total. A separate build through 0027 produced the same statistics and machine-code CRCs as the candidate with `JAY_DEBUG=noxe3opt` for all 252 cases.
+
+| Set | Base cycles | Candidate cycles | Change | Improved / tied / regressed |
+|---|---:|---:|---:|---:|
+| 84 development cases | 144,116 | 104,803 | −27.28% | 46 / 38 / 0 |
+| 168 additional cases | 398,459 | 302,052 | −24.19% | 94 / 69 / 5 |
+| All 252 cases | 542,575 | 406,855 | −25.01% | 140 / 107 / 5 |
+
+The five regressions were in blur and light attenuation, up to 4.1% more cycles. Pointer chasing and hashing tied throughout. Both builds issued 4,270 sends with no spills or fills. A separate local check switched the statistics call in `jay_gather_stats` to `jay_estimate_cycles(..., true)` for both paths. Including grouped waits gave 27.15% and 24.32% fewer cycles respectively, with unchanged machine-code CRCs.
+
+Compilation cost increased. Median user CPU time for the release compiler and harness went from 40.4 to 63.8 ms on the first set and from 104.4 to 166.9 ms on the second. These are 22 pairs per set after two warm-up pairs, alternating which ran first. They include process startup. All 34 Jay unit tests passed locally, including a run with the address and undefined behavior sanitizers on Jay.
+
+**These results do not establish a game FPS gain.** The synthetic shaders emphasize memory latency. Jay models waits within a block and cannot measure cache hit rates, contention, overlap between threads, CPU limits or the time each shader takes in a game. A 25% reduction in the time of some passes would need to cover about 52% of the original frame time to raise FPS by 15%, assuming every other cost stayed fixed.
+
+To repeat the comparison from the repository root, configure the patched Mesa tree with `-Dbuild-tests=true` and run
+
+```bash
+ninja -C mesa/build src/intel/compiler/jay/jay_tests src/intel/compiler/jay/jay_xe3_workloads
+mesa/build/src/intel/compiler/jay/jay_tests
+python3 tools/compare-jay.py mesa/build/src/intel/compiler/jay/jay_xe3_workloads
+```
+
+Run the workload executable directly for per-shader CSV, adding `--extended` for the second set. CI reports individual regressions and checks the completeness of both sets, total cycles, sends, spills, fills and thread capacity.
+
 ### Comparing the Xe3 changes
 
 On Arc G3 Extreme, use the same perf driver for both runs. Use `JAY_DEBUG=noxe3opt %command%` as the baseline and remove that flag for the candidate. Keep resolution, quality, upscaling and power settings identical. Disable frame generation and frame caps. Alternate at least five pairs of runs through the same benchmark. A 15% rendered FPS gain requires mean frame time to fall to at most 1/1.15 (86.96%) of baseline for the same workload. Record cold shader compilation time separately. Warm both shader caches. Compare GPU time, mean frame time and 1% lows. Check matching captures for rendering differences.
@@ -38,11 +76,12 @@ The driver carries its defaults inside the library. The package builds it, as al
 
 | Part | Default | Holds when |
 |---|---|---|
+| Xe3 experiments | Enabled unless disabled with `JAY_DEBUG=noxe3opt` | Jay on Xe3 (verx10 300), with the register trial limited to eligible compute and fragment shaders |
 | Code generation | as `INTEL_SHADER_TUNE=all:idx:vrtretry:pack` and `INTEL_JAY_NO_SIMD32_MRT=1` (driconf option `anv_shader_tune_defaults=true`) | the application's engine name is `vkd3d`; Jay compiles the shaders (Xe2, Xe3; not with `INTEL_DEBUG=no-jay` or `anv_disable_jay`); vertex, tessellation, geometry, fragment and compute shaders |
 | Constants | `anv_promote_cbv_to_push_buffers`, `anv_push_pointer_keep_threads`, `anv_push_pointer_optimal_ranges`, `anv_push_pointer_block_loads`, `anv_push_pointer_hoist_loads` = `true` | the same, and the device's VM has a scratch page (`anv_enable_scratch_page`, Mesa's own default), because this part reads memory ahead of the shader (the first is also Mesa's own default for `vkd3d` and `DXVK`, without these conditions) |
 | Time slice | `anv_xe_timeslice_us=5000`: the GPU's scheduler (the GuC) switches between the game's own render and compute queues after 5 ms instead of the engine's 1 ms | the application's engine name is `vkd3d` and the kernel driver is xe, on every GPU generation (it changes no shader) |
 
-For every other application (DXVK, native Vulkan, a game's launcher) the build compiles and schedules as the unpatched build does, and on every other GPU generation it compiles as that one does.
+The engine-specific defaults above leave DXVK, native Vulkan and game launchers alone. The Xe3 compiler experiments apply independently of the engine name.
 
 * **`idx`** is `andnot`, `shradd` and `oradd` together: three rewrites of index arithmetic, each exact for every input (0002 to 0004).
 * **`pack`** recognises a quantise-and-pack sequence through signed value ranges and turns it into an xor (0006).
@@ -104,6 +143,9 @@ Every switch is an environment variable of the game (`<name>=<value> %command%`)
 | 0025 one switch for the constants | Without `anv_promote_cbv_to_push_buffers` the `anv_push_pointer_*` options are off (`optimal_ranges` alone still chose other pushed ranges for ordinary uniform buffers) | new | the promotion is off |
 | 0026 conditions without xmlconfig | A build without xmlconfig (the package's) holds the entries of 0020 and 0023 to the conditions of the built-in configuration: none of the series' options where Jay does not compile the shaders (`INTEL_DEBUG=no-jay`, `anv_disable_jay`), only `anv_shader_tune_defaults` without a scratch page (`anv_enable_scratch_page=false`); Mesa's own promotion stays. Before it, neither condition did anything in such a build | new | Jay is off, or there is no scratch page |
 | 0027 time slice | `anv_xe_timeslice_us`: the GuC's time slice for the render and compute queues (`DRM_XE_EXEC_QUEUE_SET_PROPERTY_TIMESLICE` when the exec queue is created; a value the kernel refuses is left out again), 5000 for the engine `vkd3d` in the built-in configuration and in `00-anv-defaults.conf`, on every device (0026's conditions leave it alone); in the `anv perf:` line | new | engine `vkd3d`, xe |
+| 0028–0034 | Arithmetic, scheduling, descriptor and move optimizations with a shared opt-out | new | Jay on Xe3 |
+| 0035–0036 | Account for grouped waits and try overlapping reads with more registers | new | Eligible Xe3 compute and fragment shaders |
+| 0037 | Offline compiler workloads for the Arc B390 | new | Test builds only |
 
 **Left out of the test series** (11 patches; they stay with the test driver): the consumer hoisting pass (`hoist`: assumes a shader does not read through one view what it writes through another, which cannot be proved from the shader), immediate spill offsets (`spillimm`: only matters when a shader spills, and none does with these defaults), the constant-load cache control and latency knobs, `INTEL_JAY_VRT_MODE`, `INTEL_PUSH_MAX_REGS` (two patches), `INTEL_COARSE_Z_FP32` (undoes a precision fix of Mesa), the stage names of `INTEL_DEBUG=pc`, the narrower image barriers, the skipped depth-stencil state (relies on the hardware keeping state), and the other surface layouts for `vkCmdFillBuffer` (the layer does those clears itself). None of them was in the set that was measured as a whole.
 

@@ -1,0 +1,160 @@
+From d6deed352973136117cab27ac6836df1754574b3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:53:50 +0000
+Subject: [PATCH] jay: model grouped scoreboard waits for Xe3 register trials
+
+---
+ src/intel/compiler/jay/jay_from_nir.c         |  2 +-
+ src/intel/compiler/jay/jay_performance.c      | 46 +++++++++++++------
+ src/intel/compiler/jay/jay_private.h          |  2 +-
+ .../compiler/jay/test/test-optimizer.cpp      | 33 +++++++++++++
+ 4 files changed, 66 insertions(+), 17 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index e56c305..c71369a 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -4928,7 +4928,7 @@ jay_gather_stats(const jay_shader *s, struct genisa_stats *stats)
+    }
+ 
+    /* It's unclear how to report cycle counts with multiple functions... */
+-   stats->cycles = jay_estimate_cycles(jay_shader_get_entrypoint((void *) s));
++   stats->cycles = jay_estimate_cycles(jay_shader_get_entrypoint((void *) s), false);
+    stats->spills = s->spills;
+    stats->fills = s->fills;
+    stats->sends -= (s->spills + s->fills);
+diff --git a/src/intel/compiler/jay/jay_performance.c b/src/intel/compiler/jay/jay_performance.c
+index a15cbb3..ae8b20d 100644
+--- a/src/intel/compiler/jay/jay_performance.c
++++ b/src/intel/compiler/jay/jay_performance.c
+@@ -216,7 +216,7 @@ fifo_get(struct alu_fifo *fifo, unsigned index)
+  * IGC's StaticCycleProfiling pass. It could be improved, but it's a start.
+  */
+ static unsigned
+-estimate_block_cycles(jay_function *f, jay_block *block)
++estimate_block_cycles(jay_function *f, jay_block *block, bool grouped_waits)
+ {
+    unsigned cycle = 0;
+    jay_inst *prev = NULL;
+@@ -232,21 +232,37 @@ estimate_block_cycles(jay_function *f, jay_block *block)
+          cycle += jay_occupancy(shader, prev);
+       }
+ 
+-      if (I->dep.mode && sbid[I->dep.sbid]) {
+-         unsigned latency = 0;
+-         if (I->dep.mode == GEN_SBID_SRC) {
+-            if (sbid[I->dep.sbid]->op == JAY_OPCODE_SEND) {
+-               latency = jay_send_src_latency(shader, sbid[I->dep.sbid]);
+-            } else {
+-               /* IGC uses occupancy for this. Hit only by DPAS */
+-               latency = jay_occupancy(shader, sbid[I->dep.sbid]);
+-            }
++      /* Lowering uses ALLRD / ALLWR with an immediate mask when an
++       * instruction waits for several tokens. Waiting for sources leaves
++       * the destination pending. Reusing an SBID waits for completion.
++       * As for single-token dependencies, only model local producers.
++       */
++      uint32_t waits = I->dep.mode ? BITFIELD_BIT(I->dep.sbid) : 0;
++      bool src_only = I->dep.mode == GEN_SBID_SRC;
++      if (grouped_waits && I->op == JAY_OPCODE_SYNC &&
++          (jay_sync_op(I) == TGL_SYNC_ALLRD ||
++           jay_sync_op(I) == TGL_SYNC_ALLWR)) {
++         assert(!I->dep.mode && jay_is_imm(I->src[0]));
++         waits = jay_as_uint(I->src[0]);
++         src_only = jay_sync_op(I) == TGL_SYNC_ALLRD;
++      }
++
++      u_foreach_bit(id, waits) {
++         jay_inst *producer = sbid[id];
++         if (!producer)
++            continue;
++
++         unsigned latency;
++         if (src_only) {
++            latency = producer->op == JAY_OPCODE_SEND ?
++                         jay_send_src_latency(shader, producer) :
++                         jay_occupancy(shader, producer);
+          } else {
+-            latency = jay_latency(shader, sbid[I->dep.sbid], false);
+-            sbid[I->dep.sbid] = NULL;
++            latency = jay_latency(shader, producer, false);
++            sbid[id] = NULL;
+          }
+ 
+-         cycle = MAX2(cycle, sbid_issue[I->dep.sbid] + latency);
++         cycle = MAX2(cycle, sbid_issue[id] + latency);
+       }
+ 
+       if (I->dep.regdist) {
+@@ -298,12 +314,12 @@ estimate_block_cycles(jay_function *f, jay_block *block)
+ }
+ 
+ unsigned
+-jay_estimate_cycles(jay_function *f)
++jay_estimate_cycles(jay_function *f, bool grouped_waits)
+ {
+    float cycles = 0;
+ 
+    jay_foreach_block(f, block) {
+-      cycles += block->weight * (float) estimate_block_cycles(f, block);
++      cycles += block->weight * (float) estimate_block_cycles(f, block, grouped_waits);
+    }
+ 
+    return cycles;
+diff --git a/src/intel/compiler/jay/jay_private.h b/src/intel/compiler/jay/jay_private.h
+index 14c024f..a20f321 100644
+--- a/src/intel/compiler/jay/jay_private.h
++++ b/src/intel/compiler/jay/jay_private.h
+@@ -129,7 +129,7 @@ gen_pipe jay_inst_exec_pipe(const struct intel_device_info *devinfo,
+                             jay_inst *I);
+ 
+ unsigned jay_latency(jay_shader *s, jay_inst *I, bool bias_acc);
+-unsigned jay_estimate_cycles(jay_function *f);
++unsigned jay_estimate_cycles(jay_function *f, bool grouped_waits);
+ 
+ struct jay_shader_bin *jay_to_binary(jay_shader *s,
+                                      void *const_data,
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index c270e5b..31a6bf5 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -806,3 +806,36 @@ TEST(JayLogic, SharedOrUnencodable)
+       ralloc_free(ctx);
+    }
+ }
++
++TEST(JayXe3, GroupedWaits)
++{
++   void *ctx = ralloc_context(NULL);
++   jay_builder *b = jay_test_builder(ctx);
++   auto *dev = const_cast<intel_device_info *>(b->shader->devinfo);
++   dev->ver = 30;
++   dev->verx10 = 300;
++   for (unsigned id : {0u, 31u}) {
++      auto *read = jay_alloc_inst(b, JAY_OPCODE_SEND, 4, sizeof(jay_send_info));
++      read->type = JAY_TYPE_U32;
++      read->dst = jay_bare_reg(GPR, id);
++      jay_set_send_sfid(read, GEN_SFID_SAMPLER);
++      read->dep = gen_swsb_sbid(GEN_SBID_SET, id);
++      jay_builder_insert(b, read);
++   }
++
++   const uint32_t mask = BITFIELD_BIT(0) | BITFIELD_BIT(31);
++   jay_SYNC(b, mask, TGL_SYNC_ALLRD);
++   const unsigned src = jay_estimate_cycles(b->func, true);
++   EXPECT_GT(src, jay_estimate_cycles(b->func, false));
++   jay_SYNC(b, mask, TGL_SYNC_ALLWR);
++   const unsigned dst = jay_estimate_cycles(b->func, true);
++   EXPECT_GT(dst, src);
++
++   /* Single waits must give the same completion time for the last read. */
++   jay_inst *last = jay_last_inst(jay_last_block(b->func));
++   jay_set_sync_op(last, TGL_SYNC_NOP);
++   last->src[0] = jay_null();
++   last->dep = gen_swsb_sbid(GEN_SBID_DST, 31);
++   EXPECT_EQ(jay_estimate_cycles(b->func, true), dst);
++   ralloc_free(ctx);
++}
+-- 
+2.43.0
+

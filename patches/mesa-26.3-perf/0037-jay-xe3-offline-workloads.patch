@@ -1,0 +1,218 @@
+From a88185413c340716d5ae79327d9dcf1126ffe75e Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 08:06:59 +0000
+Subject: [PATCH] jay: compile synthetic Xe3 compute and fragment workloads
+ offline
+
+---
+ src/intel/compiler/jay/meson.build          |   9 +
+ src/intel/compiler/jay/test/xe3-workloads.c | 177 ++++++++++++++++++++
+ 2 files changed, 186 insertions(+)
+ create mode 100644 src/intel/compiler/jay/test/xe3-workloads.c
+
+diff --git a/src/intel/compiler/jay/meson.build b/src/intel/compiler/jay/meson.build
+index 606b5a6..6aaefb7 100644
+--- a/src/intel/compiler/jay/meson.build
++++ b/src/intel/compiler/jay/meson.build
+@@ -100,6 +100,15 @@ idep_intel_compiler_jay = declare_dependency(
+ )
+ 
+ if with_tests
++  executable(
++    'jay_xe3_workloads',
++    'test/xe3-workloads.c',
++    include_directories : [inc_include, inc_src, inc_intel],
++    dependencies : [idep_intel_compiler_jay, idep_intel_compiler_brw,
++                    idep_mesautil, idep_intel_dev, idep_mda],
++    build_by_default : false,
++  )
++
+   test(
+     'jay_tests',
+     executable(
+diff --git a/src/intel/compiler/jay/test/xe3-workloads.c b/src/intel/compiler/jay/test/xe3-workloads.c
+new file mode 100644
+index 0000000..873847b
+--- /dev/null
++++ b/src/intel/compiler/jay/test/xe3-workloads.c
+@@ -0,0 +1,177 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Offline compiler workloads for the Panther Lake performance series.
++ * Constructs NIR, emits machine code, and reports Jay's static estimates.
++ * No GPU or Vulkan device is used. The synthetic addresses are never run.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "jay.h"
++#include "util/crc32.h"
++#include "compiler/brw/brw_nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "dev/intel_debug.h"
++#include "dev/intel_device_info.h"
++#include "compiler/glsl_types.h"
++
++static bool extended;
++
++enum workload { WEIGHTED, DEPTH, BLUR, LIGHTS, CHASE, HASH };
++static const char *names[] = {
++   "weighted", "depth", "blur", "lights", "chase", "hash"
++};
++
++static nir_def *
++build_kernel(nir_builder *b, enum workload kind, unsigned count)
++{
++   bool fs = b->shader->info.stage == MESA_SHADER_FRAGMENT;
++   nir_def *xy = fs ? nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2)) :
++                      nir_trim_vector(b, nir_load_local_invocation_id(b), 2);
++   nir_def *id = nir_channel(b, xy, 0);
++   nir_def *base = nir_u2u64(b, nir_imul_imm(b, id, 16));
++   nir_def *v = nir_imm_float(b, 0.0);
++   nir_def *state = id;
++   for (unsigned i = 0; i < count; i++) {
++      if (kind == HASH) {
++         state = nir_ixor(b, state, nir_ushr_imm(b, state, 16));
++         state = nir_imul_imm(b, state, 0x7feb352d);
++         state = nir_ixor(b, state, nir_ushr_imm(b, state, 15));
++         continue;
++      }
++      if (kind == CHASE) {
++         nir_def *offset = nir_ishl_imm(b, nir_iand_imm(b, state, 1023), 2);
++         state = nir_load_global(b, 1, 32, nir_u2u64(b, nir_iadd_imm(b, offset, 0x100000)),
++                                 .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE,
++                                 .align_mul = 4);
++         continue;
++      }
++
++      nir_def *tap;
++      if (kind == DEPTH || kind == BLUR) {
++         unsigned pitch = extended ? 5 : 8;
++         nir_def *offset = nir_imm_ivec2(b, i % pitch, i / pitch);
++         nir_def *coord = nir_iadd(b, xy, offset);
++         tap = nir_txf(b, coord, .lod = nir_imm_int(b, 0),
++                       .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
++         if (kind == DEPTH) {
++            v = nir_fmax(b, v, nir_channel(b, tap, 0));
++            continue;
++         }
++      } else {
++         unsigned stride = extended ? 0x800 : 0x1000;
++         nir_def *ptr = nir_iadd_imm(b, base, 0x100000 + i * stride);
++         tap = nir_load_global(b, kind == LIGHTS ? 4 : 1, 32, ptr,
++                               .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE,
++                               .align_mul = 4);
++         if (kind == LIGHTS) {
++            nir_def *xyz = nir_trim_vector(b, tap, 3);
++            nir_def *dist = nir_fadd_imm(b, nir_fdot(b, xyz, xyz), 1.0);
++            tap = nir_fmul(b, nir_channel(b, tap, 3), nir_frcp(b, dist));
++         }
++      }
++      v = nir_fadd(b, v, nir_fmul_imm(b, tap, 1.0 / (i + 1)));
++   }
++   return kind == HASH || kind == CHASE ? state : v;
++}
++
++static void
++compile_one(const struct brw_compiler *compiler, enum workload kind,
++            unsigned width, unsigned count)
++{
++   bool fs = kind == DEPTH || kind == BLUR;
++   mesa_shader_stage stage = fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE;
++   nir_builder b = nir_builder_init_simple_shader(stage, &compiler->nir_options[stage],
++                                                  "%s", names[kind]);
++   nir_shader *nir = b.shader;
++   nir->info.internal = false;
++   nir->info.min_subgroup_size = width ? width : 16;
++   nir->info.max_subgroup_size = width ? width : 32;
++   if (!fs)
++      nir->info.workgroup_size[0] = 64;
++   nir_def *result = build_kernel(&b, kind, count);
++   union brw_any_prog_key key = {0};
++   union brw_any_prog_data pd = {0};
++
++   if (fs) {
++      key.fs.nr_color_regions = 1;
++      nir_variable *out = nir_variable_create(nir, nir_var_shader_out,
++                                              glsl_vec4_type(), "color");
++      out->data.location = FRAG_RESULT_DATA0;
++      nir_store_var(&b, out, nir_pad_vector(&b, result, 4), 0xf);
++   } else {
++      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++      nir_def *ptr = nir_u2u64(&b, nir_imul_imm(&b, id, 16));
++      nir_store_global(&b, result, nir_iadd_imm(&b, ptr, 0x800000), .align_mul = 4);
++   }
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++   nir_validate_shader(nir, "Xe3 workload");
++   struct brw_nir_compiler_opts opts = {0};
++   brw_preprocess_nir(compiler, nir, &opts);
++   if (!fs)
++      brw_nir_lower_cs_intrinsics(nir, compiler->devinfo, &pd.cs);
++   /* Also exercise constant placement in both single and merged binaries. */
++   const uint32_t marker[] = {0xdecafbad, 0x12345678};
++   const bool with_marker = !width || (kind == WEIGHTED && count == 32);
++   if (with_marker) {
++      nir->constant_data = ralloc_memdup(nir, marker, sizeof(marker));
++      nir->constant_data_size = sizeof(marker);
++   }
++
++   struct jay_compile_params params = {
++      .mem_ctx = ralloc_context(NULL), .nir = nir, .key = &key, .prog_data = &pd,
++   };
++   struct jay_shader_bin *bin = jay_compile(compiler->devinfo, &params);
++   if (!bin || !bin->size || pd.base.program_size != bin->size ||
++       (width && bin->stats[0].dispatch_width != width))
++      abort();
++   if (with_marker &&
++       (pd.base.const_data_size != sizeof(marker) ||
++        bin->size < sizeof(marker) ||
++        pd.base.const_data_offset != bin->size - sizeof(marker) ||
++        memcmp((const uint8_t *)bin->kernel + pd.base.const_data_offset,
++               marker, sizeof(marker)) != 0))
++      abort();
++   const struct genisa_stats *s = &bin->stats[0];
++   if (width)
++      printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%08x\n", names[kind], width, count,
++             s->instrs, s->sends, s->spills, s->fills, s->vrt_size, s->vrt_threads,
++             s->cycles, util_hash_crc32(bin->kernel, bin->size));
++   ralloc_free(params.mem_ctx);
++   ralloc_free(nir);
++}
++
++int
++main(int argc, char **argv)
++{
++   extended = argc == 2 && strcmp(argv[1], "--extended") == 0;
++   if (argc > 1 && !extended)
++      return 2;
++   glsl_type_singleton_init_or_ref();
++   process_intel_debug_variable();
++   struct intel_device_info devinfo;
++   if (!intel_get_device_info_for_build(0xb080, &devinfo))
++      return 1;
++   devinfo.shader_tune_default = INTEL_SHADER_TUNE_DEFAULT_FLAGS;
++   void *ctx = ralloc_context(NULL);
++   struct brw_compiler *compiler = brw_compiler_create(ctx, &devinfo);
++   const unsigned regular[] = {2, 4, 8, 12, 16, 24, 32};
++   const unsigned extra[] = {3, 5, 7, 9, 11, 14, 17, 19, 21, 25, 30, 36, 42, 48};
++   const unsigned *sizes = extended ? extra : regular;
++   const unsigned n = extended ? ARRAY_SIZE(extra) : ARRAY_SIZE(regular);
++
++   puts("kernel,width,count,instructions,sends,spills,fills,grfs,threads,cycles,crc32");
++   for (unsigned kind = 0; kind < ARRAY_SIZE(names); kind++) {
++      for (unsigned width = 16; width <= 32; width *= 2) {
++         for (unsigned i = 0; i < n; i++)
++            compile_one(compiler, kind, width, sizes[i]);
++      }
++   }
++   /* Exercise automatic SIMD selection without adding to the fixed set. */
++   compile_one(compiler, BLUR, 0, 16);
++   compile_one(compiler, WEIGHTED, 0, 32);
++   ralloc_free(ctx);
++   glsl_type_singleton_decref();
++   return 0;
++}
+-- 
+2.43.0
+

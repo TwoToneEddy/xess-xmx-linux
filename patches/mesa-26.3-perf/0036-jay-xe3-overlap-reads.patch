@@ -1,0 +1,411 @@
+From d0d10c0da8485efa10eba39abe4d0c2326333f7d Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 08:06:59 +0000
+Subject: [PATCH] jay: overlap independent Xe3 reads at full thread occupancy
+
+For compute and fragment shaders with potentially parallel reads, try a 96 GRF partition when the original uses 32 or 64. Keep both full-occupancy alternatives through final scoreboarding. Require lower modeled latency with grouped waits and bound any added instructions. Reuse lowered NIR, retaining the winning binary and its program data together.
+---
+ src/intel/compiler/jay/jay_from_nir.c         | 143 ++++++++++++++----
+ src/intel/compiler/jay/jay_ir.h               |   5 +
+ src/intel/compiler/jay/jay_partition.c        |   5 +
+ src/intel/compiler/jay/jay_private.h          |  20 +++
+ src/intel/compiler/jay/jay_schedule.c         |  38 +++++
+ .../compiler/jay/test/test-optimizer.cpp      |  66 ++++++++
+ 6 files changed, 251 insertions(+), 26 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+index c71369a..d9c1aa2 100644
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -48,7 +48,7 @@ static const struct debug_named_value jay_debug_options[] = {
+    { "novrtretry",  JAY_DBG_NOVRTRETRY,  "Never retry at lower VRT sizes"        },
+    { "vrtalways",   JAY_DBG_VRTALWAYS,   "Retry, take any lower VRT size that fits" },
+    { "vrtnogeom",   JAY_DBG_VRTNOGEOM,   "Retry at lower VRT sizes, FS and CS only" },
+-   { "noxe3opt",    JAY_DBG_NOXE3OPT,    "Disable Xe3 perf patches 0028-0033" },
++   { "noxe3opt",    JAY_DBG_NOXE3OPT,    "Disable Xe3 perf experiments from 0028" },
+    DEBUG_NAMED_VALUE_END
+ };
+ 
+@@ -4967,33 +4967,26 @@ simd_to_index(unsigned simd)
+    return util_logbase2(simd) - 3;
+ }
+ 
++struct jay_simd_config {
++   unsigned width;
++   unsigned vrt_size_limit;
++   bool bail_if_inefficient;
++   bool track_helpers;
++   bool debug;
++};
++
+ static struct jay_shader_bin *
+-jay_compile_simd(const struct intel_device_info *devinfo,
+-                 const struct jay_compile_params *params,
+-                 unsigned simd_width,
+-                 bool bail_if_inefficient,
+-                 struct jay_fs_perprim_data *fs_perprim,
+-                 unsigned vrt_size_limit)
++jay_emit_simd(const struct intel_device_info *devinfo,
++              const struct jay_compile_params *params,
++              struct jay_fs_perprim_data *fs_perprim,
++              const struct jay_simd_config *config,
++              bool expand_vrt, unsigned *wait_cycles)
+ {
+    nir_shader *nir = params->nir;
+    union brw_any_prog_data *prog_data = params->prog_data;
+-
+-   jay_debug = debug_get_option_jay_debug();
+-   bool debug =
+-      (!intel_shader_dump_filter ||
+-       intel_shader_dump_filter == prog_data->base.source_hash) &&
+-      INTEL_DEBUG(intel_debug_flag_for_shader_stage(nir->info.stage)) &&
+-      (!nir->info.internal || NIR_DEBUG(PRINT_INTERNAL));
+-
+-   bool track_helpers = false;
+-   jay_process_nir_for_simd(devinfo, params, simd_width, &track_helpers);
+-
+-   if (debug) {
+-      /* We can't use nir_print_shader since it reindexes SSA defs. */
+-      fprintf(stdout, "NIR right before from_nir:\n\n");
+-      nir_print_shader_annotated(nir, stdout, NULL);
+-      fflush(stdout);
+-   }
++   const unsigned simd_width = config->width;
++   const unsigned vrt_size_limit = config->vrt_size_limit;
++   const bool debug = config->debug;
+ 
+    jay_shader *s = jay_new_shader(NULL, nir->info.stage);
+    s->dispatch_width = simd_width;
+@@ -5001,7 +4994,8 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+    s->devinfo = devinfo;
+    s->prog_data = prog_data;
+    s->archiver = params->archiver;
+-   s->helpers_tracked = track_helpers;
++   s->helpers_tracked = config->track_helpers;
++   s->expand_vrt = expand_vrt;
+    s->use_efficient_64bit = params->key->base.use_efficient_64bit;
+    s->vrt_size_limit = vrt_size_limit;
+ 
+@@ -5077,7 +5071,7 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+     *
+     * XXX: add VRT occupancy check
+     */
+-   if (bail_if_inefficient && s->num_regs[MEM] > 0) {
++   if (config->bail_if_inefficient && s->num_regs[MEM] > 0) {
+       if (debug) {
+          fprintf(stdout,
+                  "Jay SIMD%u shader skipped due to num_regs[MEM] = %u > 0.\n",
+@@ -5087,6 +5081,8 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+       return NULL;
+    }
+ 
++   s->check_parallel_reads = wait_cycles && !expand_vrt &&
++                             prog_data->base.grf_used < 96;
+    JAY_PASS(s, jay_schedule);
+ 
+    if (debug) {
+@@ -5162,6 +5158,9 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+    struct genisa_stats *stats = &bin->stats[0];
+ 
+    jay_gather_stats(s, stats);
++   if (wait_cycles && !stats->spills && !stats->fills &&
++       (expand_vrt || s->parallel_reads))
++      *wait_cycles = jay_estimate_cycles(jay_shader_get_entrypoint(s), true);
+    stats->code_size = bin->size;
+    stats->workgroup_memory_size = nir->info.shared_size;
+ 
+@@ -5213,6 +5212,98 @@ jay_compile_simd(const struct intel_device_info *devinfo,
+    return bin;
+ }
+ 
++static struct jay_shader_bin *
++jay_compile_simd(const struct intel_device_info *devinfo,
++                 const struct jay_compile_params *params,
++                 unsigned simd_width,
++                 bool bail_if_inefficient,
++                 struct jay_fs_perprim_data *fs_perprim,
++                 unsigned vrt_size_limit)
++{
++   nir_shader *nir = params->nir;
++   union brw_any_prog_data *prog_data = params->prog_data;
++
++   jay_debug = debug_get_option_jay_debug();
++   bool debug =
++      (!intel_shader_dump_filter ||
++       intel_shader_dump_filter == prog_data->base.source_hash) &&
++      INTEL_DEBUG(intel_debug_flag_for_shader_stage(nir->info.stage)) &&
++      (!nir->info.internal || NIR_DEBUG(PRINT_INTERNAL));
++
++   bool track_helpers = false;
++   jay_process_nir_for_simd(devinfo, params, simd_width, &track_helpers);
++
++   if (debug) {
++      /* We can't use nir_print_shader since it reindexes SSA defs. */
++      fprintf(stdout, "NIR right before from_nir:\n\n");
++      nir_print_shader_annotated(nir, stdout, NULL);
++      fflush(stdout);
++   }
++
++   const struct jay_simd_config config = {
++      .width = simd_width,
++      .vrt_size_limit = vrt_size_limit,
++      .bail_if_inefficient = bail_if_inefficient,
++      .track_helpers = track_helpers,
++      .debug = debug,
++   };
++
++   /* Xe3 has ten threads per EU at 32, 64 and 96 GRFs. The smallest
++    * partition can force the scheduler to wait for a previous load before
++    * issuing an independent one. Respect explicit size controls and never
++    * nest a trial inside the existing smaller-file retry.
++    */
++   const struct intel_shader_tune *tune =
++      intel_shader_tune_lookup(prog_data->base.source_hash);
++   if (!jay_xe3_opt(devinfo->verx10) || vrt_size_limit || nir->info.internal ||
++       (nir->info.stage != MESA_SHADER_COMPUTE &&
++        nir->info.stage != MESA_SHADER_FRAGMENT) ||
++       (jay_debug & (JAY_DBG_NOOPT | JAY_DBG_NOSCHED | JAY_DBG_SPILL |
++                     JAY_DBG_SYNC | JAY_DBG_NOVRTRETRY | JAY_DBG_VRTALWAYS)) ||
++       (tune && (tune->grf || (tune->flags & INTEL_SHADER_TUNE_VRT_ALWAYS))) ||
++       intel_threads_per_eu_set != (uint32_t)-1 ||
++       intel_threads_per_eu_min != (uint32_t)-1) {
++      return jay_emit_simd(devinfo, params, fs_perprim, &config, false, NULL);
++   }
++
++   /* Both emissions read the same lowered NIR. Keep separate output data
++    * so the relocation list, constant data offsets and kernel stay paired.
++    * Some callers supply only the stage's member of the union.
++    */
++   const size_t data_size = nir->info.stage == MESA_SHADER_COMPUTE ?
++                               sizeof(prog_data->cs) : sizeof(prog_data->fs);
++   union brw_any_prog_data trial_data;
++   memcpy(&trial_data, prog_data, data_size);
++   unsigned base_cycles = 0;
++   struct jay_shader_bin *base =
++      jay_emit_simd(devinfo, params, fs_perprim, &config, false, &base_cycles);
++   /* Skip short shaders where even two L3 misses largely overlap. */
++   if (!base || base_cycles < 350)
++      return base;
++
++   struct jay_compile_params trial = *params;
++   trial.prog_data = &trial_data;
++   unsigned trial_cycles = 0;
++   struct jay_shader_bin *wide =
++      jay_emit_simd(devinfo, &trial, fs_perprim, &config, true, &trial_cycles);
++   const bool keep = wide && jay_prefer_expanded_vrt(
++      &base->stats[0], &wide->stats[0], base_cycles, trial_cycles);
++   if (debug) {
++      fprintf(stdout, "Jay SIMD%u, %u vs 96 GRFs, grouped waits: %u vs %u "
++                      "cycles, keeping %u GRFs\n",
++              simd_width, base->stats[0].vrt_size, base_cycles, trial_cycles,
++              keep ? 96 : base->stats[0].vrt_size);
++   }
++   if (keep) {
++      memcpy(prog_data, &trial_data, data_size);
++      ralloc_free(base);
++      return wide;
++   }
++
++   ralloc_free(wide);
++   return base;
++}
++
+ /* The VRT register file sizes are 32, 64, 96, 128, 160, 192 and 256 GRFs, see
+  * intel_vrt_register_file_size().
+  */
+diff --git a/src/intel/compiler/jay/jay_ir.h b/src/intel/compiler/jay/jay_ir.h
+index 6c05717..6e819eb 100644
+--- a/src/intel/compiler/jay/jay_ir.h
++++ b/src/intel/compiler/jay/jay_ir.h
+@@ -861,6 +861,11 @@ typedef struct jay_shader {
+     */
+    unsigned vrt_size_limit;
+    bool vrt_limit_failed;
++
++   /* Probe more space for overlapping independent loads at full occupancy. */
++   bool expand_vrt;
++   bool check_parallel_reads;
++   bool parallel_reads;
+ } jay_shader;
+ 
+ static inline jay_shader *
+diff --git a/src/intel/compiler/jay/jay_partition.c b/src/intel/compiler/jay/jay_partition.c
+index ec8f278..f6a8220 100644
+--- a/src/intel/compiler/jay/jay_partition.c
++++ b/src/intel/compiler/jay/jay_partition.c
+@@ -412,6 +412,11 @@ jay_partition_grf(jay_shader *shader)
+                                       shader->prog_data->base.source_hash,
+                                       uniform_grfs + estimate_nonunif_grf);
+ 
++      if (shader->expand_vrt) {
++         assert(!shader->vrt_size_limit && hw_grfs <= 96 && !spilling);
++         hw_grfs = 96;
++      }
++
+       /* VRT probe: the caller wants to know whether the shader also fits a
+        * smaller register file. A probe never spills: it fails as soon as the
+        * register demand does not fit (the second iteration of this loop), or
+diff --git a/src/intel/compiler/jay/jay_private.h b/src/intel/compiler/jay/jay_private.h
+index a20f321..1fb493c 100644
+--- a/src/intel/compiler/jay/jay_private.h
++++ b/src/intel/compiler/jay/jay_private.h
+@@ -32,6 +32,26 @@ jay_xe3_opt(unsigned verx10)
+    return verx10 == 300 && !(jay_debug & JAY_DBG_NOXE3OPT);
+ }
+ 
++/* Only trade register space for a material improvement after scheduling.
++ * Keep the ordinary binary on ties, occupancy loss or extra memory traffic.
++ */
++static inline bool
++jay_prefer_expanded_vrt(const struct genisa_stats *base,
++                        const struct genisa_stats *wide,
++                        unsigned base_cycles, unsigned wide_cycles)
++{
++   /* Allow up to 3% more instructions only for large latency wins.
++    * Extra moves can be cheaper than serializing memory operations.
++    */
++   const unsigned max_percent = wide->instrs > base->instrs ? 75 : 95;
++   return wide->vrt_threads == base->vrt_threads &&
++          wide->vrt_size > base->vrt_size && wide->vrt_size <= 96 &&
++          !wide->spills && !wide->fills &&
++          wide->sends <= base->sends &&
++          (uint64_t)wide->instrs * 100 <= (uint64_t)base->instrs * 103 &&
++          wide->cycles <= base->cycles && wide_cycles > 0 &&
++          (uint64_t)wide_cycles * 100 <= (uint64_t)base_cycles * max_percent;
++}
+ 
+ struct jay_fs_perprim_data {
+    int32_t per_primitive_offsets[VARYING_SLOT_MAX];
+diff --git a/src/intel/compiler/jay/jay_schedule.c b/src/intel/compiler/jay/jay_schedule.c
+index 3218e7a..c07c359 100644
+--- a/src/intel/compiler/jay/jay_schedule.c
++++ b/src/intel/compiler/jay/jay_schedule.c
+@@ -333,6 +333,40 @@ rank_paths(struct sched_ctx *s, struct sched_block *block, bool backward)
+    return longest + 1;
+ }
+ 
++/* Avoid a second allocation when the reads form a serial chain. In the
++ * post-spill DAG every predecessor has a smaller node number. Propagate
++ * the most recent read on any incoming path. If the previous read does
++ * not reach the current one, the two can potentially run in parallel.
++ * Reuse the path array before rank_paths overwrites it.
++ */
++static bool
++has_parallel_reads(struct sched_ctx *s, const struct sched_block *block)
++{
++   unsigned reads = 0, last = 0;
++   bool parallel = false;
++   for (uint32_t node = block->first; node <= block->last; node++) {
++      jay_inst *I = s->insts[node];
++      uint32_t ancestor = 0;
++      jay_dag_foreach_edge(&s->dag, node, edge) {
++         ancestor = MAX2(ancestor, s->path[edge->node]);
++      }
++
++      if (I->op == JAY_OPCODE_SEND && jay_send_pure(I) &&
++          !jay_is_null(I->dst) &&
++          (jay_send_sfid(I) == GEN_SFID_UGM ||
++           jay_send_sfid(I) == GEN_SFID_TGM ||
++           jay_send_sfid(I) == GEN_SFID_SAMPLER)) {
++         parallel |= ancestor < last;
++         last = node;
++         if (++reads >= 4 && parallel)
++            return true;
++         ancestor = node;
++      }
++      s->path[node] = ancestor;
++   }
++   return false;
++}
++
+ static int32_t
+ choose_inst(struct sched_ctx *s, enum sched_mode mode)
+ {
+@@ -700,6 +734,10 @@ pass(jay_function *f)
+           */
+          struct sched_block *info = &sctx.blocks[block->index];
+          unsigned count = info->last + 1 - info->first;
++         if (count >= 4 && sctx.phase == POSTSPILL &&
++             f->shader->check_parallel_reads && !f->shader->parallel_reads)
++            f->shader->parallel_reads = has_parallel_reads(&sctx, info);
++
+          if (count >= 4 && info->latency > count) {
+             /* No legal ordering can beat the longest chain or issue count. */
+             unsigned chain = rank_paths(&sctx, info, false);
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index 31a6bf5..f867f90 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -839,3 +839,69 @@ TEST(JayXe3, GroupedWaits)
+    EXPECT_EQ(jay_estimate_cycles(b->func, true), dst);
+    ralloc_free(ctx);
+ }
++
++TEST(JayXe3, RegisterTrial)
++{
++   genisa_stats base = {};
++   base.vrt_size = 32;
++   base.vrt_threads = 10;
++   base.instrs = 100;
++   base.sends = 12;
++   base.cycles = 1000;
++
++   auto wide = base;
++   wide.vrt_size = 96;
++   EXPECT_TRUE(jay_prefer_expanded_vrt(&base, &wide, 1000, 950));
++   EXPECT_FALSE(jay_prefer_expanded_vrt(&base, &wide, 1000, 951));
++   EXPECT_FALSE(jay_prefer_expanded_vrt(&base, &wide, 1000, 0));
++
++   wide.instrs = 103;
++   EXPECT_FALSE(jay_prefer_expanded_vrt(&base, &wide, 1000, 751));
++   EXPECT_TRUE(jay_prefer_expanded_vrt(&base, &wide, 1000, 750));
++   wide.instrs++;
++   EXPECT_FALSE(jay_prefer_expanded_vrt(&base, &wide, 1000, 500));
++
++   wide = base;
++   wide.vrt_size = 96;
++   for (auto field : {&genisa_stats::spills, &genisa_stats::fills,
++                      &genisa_stats::sends, &genisa_stats::cycles}) {
++      auto bad = wide;
++      (bad.*field)++;
++      EXPECT_FALSE(jay_prefer_expanded_vrt(&base, &bad, 1000, 500));
++   }
++   wide.vrt_threads--;
++   EXPECT_FALSE(jay_prefer_expanded_vrt(&base, &wide, 1000, 500));
++}
++
++TEST(JayXe3, SerialReadChain)
++{
++   for (bool serial : {false, true}) {
++      void *ctx = ralloc_context(NULL);
++      jay_builder *b = jay_test_builder(ctx);
++      auto *s = b->shader;
++      auto *dev = const_cast<intel_device_info *>(s->devinfo);
++      dev->ver = 30;
++      dev->verx10 = 300;
++      s->check_parallel_reads = true;
++      s->partition.units_x16[0] = 16;
++      s->num_regs[GPR] = 10;
++      jay_def addr = jay_alloc_def(b, GPR, 1);
++      jay_MOV(b, addr, 0);
++      jay_def first = addr;
++      for (unsigned i = 0; i < 4; i++) {
++         auto *read = jay_alloc_inst(b, JAY_OPCODE_SEND, 4, sizeof(jay_send_info));
++         read->type = JAY_TYPE_U32;
++         read->dst = jay_alloc_def(b, GPR, 1);
++         read->src[2] = (i == 3 && !serial) ? first : addr;
++         jay_set_send_type_0(read, JAY_TYPE_U32);
++         jay_set_send_type_1(read, JAY_TYPE_U32);
++         jay_set_send_sfid(read, GEN_SFID_UGM);
++         jay_set_send_pure(read, true);
++         jay_builder_insert(b, read);
++         addr = jay_ADD_u32(b, read->dst, 4);
++      }
++      jay_schedule(s);
++      EXPECT_EQ(s->parallel_reads, !serial);
++      ralloc_free(ctx);
++   }
++}
+-- 
+2.43.0
+
