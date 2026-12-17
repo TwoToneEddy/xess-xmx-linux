@@ -70,6 +70,7 @@ jobs:
         run: |
           bash tools/tests/overlay.sh
           bash tools/tests/clawdeck-test.sh
+          bash tools/tests/clawdeck-perf.sh
       - name: the install scripts in a sandbox
         run: bash tools/tests/install-sandbox.sh
       - name: the Proton hook's launch options in a sandbox
@@ -468,6 +469,18 @@ jobs:
           name: ${{ matrix.name == '26.1.2' && 'libvulkan_intel' || format('libvulkan_intel-{0}', matrix.name) }}
           path: mesa/build/src/intel/vulkan/libvulkan_intel.so
           retention-days: 30   # release archives are packed from artifacts downloaded soon after the push
+      - name: Bundle the Xe3 driver and ClawDeck installer
+        if: startsWith(matrix.name, 'perf-')
+        run: |
+          mkdir clawdeck-perf
+          cp mesa/build/src/intel/vulkan/libvulkan_intel.so clawdeck-perf.sh docs/clawdeck-arc-g3-extreme.md clawdeck-perf/
+          grep -aq noxe3opt clawdeck-perf/libvulkan_intel.so
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(matrix.name, 'perf-')
+        with:
+          name: clawdeck-perf
+          path: clawdeck-perf/
+          retention-days: 30
       # The build record, an artifact of its own next to each driver (the release archive does not get it): what the
       # binary cannot tell later. intro-buildoptions.json: every option as Meson resolved it; meson-log.txt: the
       # compiler and the version of each library Meson found; packages.txt: the container's packages

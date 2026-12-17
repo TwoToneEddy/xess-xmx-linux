@@ -6,41 +6,20 @@ Install the experimental Mesa driver alongside ClawDeck's pinned driver and sele
 
 This guide assumes ClawDeck has already installed XeSS XMX in per-game mode with `MESA=perf-26.3.2`. The [ClawDeck test/atlas-combined build](https://github.com/TwoToneEddy/ClawDeck/blob/c667ae999c0750ffce01c3599dbbef7f34fd6a7f/assets/versions.json) pins package `20261213`, which defaults to that driver on Xe3.
 
-Sign in to GitHub and download [libvulkan_intel-perf-26.3.2](https://github.com/TwoToneEddy/xess-xmx-linux/actions/runs/50007948855/artifacts/17094383934) from [build 502b501](https://github.com/TwoToneEddy/xess-xmx-linux/actions/runs/50007948855). If the artifact has expired, use the same artifact name from a successful [perf/arc-g3-extreme build](https://github.com/TwoToneEddy/xess-xmx-linux/actions/workflows/build.yml?query=branch%3Aperf%2Farc-g3-extreme).
+Sign in to GitHub and download **clawdeck-perf** from a [performance branch build](https://github.com/TwoToneEddy/xess-xmx-linux/actions/workflows/build.yml?query=branch%3Aperf%2Farc-g3-extreme) that includes the installer. Extract the ZIP and keep the folder for removal.
 
 ## 2. Install alongside the pinned driver
 
-Close your games, switch to Desktop Mode and extract the ZIP. Open Konsole in the folder containing the extracted `libvulkan_intel.so`. Run this block as your desktop user. No sudo or reboot is needed.
+Close games and open Konsole in the extracted folder in Desktop Mode. Run as your desktop user without sudo.
 
 ```bash
-(
-set -eu
-f="$HOME/.local/share/clawdeck/xmx.env"
-grep -qx 'MESA=perf-26.3.2' "$f" || {
-    echo "Check that ClawDeck has installed XeSS XMX with Mesa perf-26.3.2."
-    exit 1
-}
-
-p=$(sed -n 's/^VK_DRIVER_FILES=//p' "$f" |
-    tr ':' '\n' | sed -n 's|/run/intel_icd.json$||p')
-test -f "$p/lib/mesa-perf-26.3.2/libvulkan_intel.so" || {
-    echo "Cannot find the pinned driver in ClawDeck's active package."
-    exit 1
-}
-
-grep -aq noxe3opt libvulkan_intel.so || {
-    echo "Check the extracted folder and the performance artifact."
-    exit 1
-}
-
-dest="$p/lib/mesa-perf-26.3.2~g3"
-mkdir "$dest"
-install -m 755 libvulkan_intel.so "$dest/"
-echo "Installed the Arc G3 Extreme test driver in $dest"
-)
+bash clawdeck-perf.sh install
+bash clawdeck-perf.sh status
 ```
 
-The block stops if the test directory already exists. It leaves the pinned driver and `xmx.env` unchanged.
+For an older driver-only download such as [build 502b501](https://github.com/TwoToneEddy/xess-xmx-linux/actions/runs/50007948855/artifacts/17094383934), run `bash clawdeck-perf.sh install "/path/to/extracted/folder"` from this repository. The folder must contain `libvulkan_intel.so`.
+
+The script reads ClawDeck's active package from `xmx.env` and adds a separate driver directory. It leaves the pinned driver, overlay and Steam settings unchanged. Status checks the installed file, while the Proton log below shows which driver a game loaded.
 
 ## 3. Select the test driver for one game
 
@@ -72,4 +51,10 @@ Restart the game between configurations. Warm the shader cache for each one, dis
 
 ## 5. Switch back
 
-Restore the original Steam launch options and relaunch the game. This uses ClawDeck's pinned driver again. To remove the test files too, close games and delete only the `mesa-perf-26.3.2~g3` directory printed by the installer. If ClawDeck updates to a different package directory, remove the override and check the new package before testing again.
+Restore your original Steam launch options. To uninstall, close games and run the following from the extracted folder before updating ClawDeck's XMX package.
+
+```bash
+bash clawdeck-perf.sh remove
+```
+
+This removes the test driver from the active package. It also recognises the earlier manual installation in `lib/mesa-perf-26.3.2~g3` by its driver markers. Script installations have a checksum and removal stops if the file changed. To try a newer build, remove the previous one first.
