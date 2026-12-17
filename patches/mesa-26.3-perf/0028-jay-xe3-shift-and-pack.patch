@@ -1,0 +1,120 @@
+From afee3cb30307ba0d7e63bccd1606ba9e6d9a9819 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:15:29 +0000
+Subject: [PATCH] jay: fuse Xe3 shift-adds and disjoint bit packing
+
+Use signed MAD for shift 14 and unsigned MAD for shift 15. The old unsigned pattern reused the final signed loop index (13). Extend the existing BFI lowering to single-use OR and XOR packs on Xe3.
+---
+ src/intel/compiler/jay/jay_nir_algebraic.py   | 19 +++++--
+ .../compiler/jay/test/test-optimizer.cpp      | 49 +++++++++++++++++++
+ 2 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/compiler/jay/jay_nir_algebraic.py b/src/intel/compiler/jay/jay_nir_algebraic.py
+index 6def40d..caa82bd 100644
+--- a/src/intel/compiler/jay/jay_nir_algebraic.py
++++ b/src/intel/compiler/jay/jay_nir_algebraic.py
+@@ -48,6 +48,14 @@ for s in range(1, 31):
+          ('bfi', mask, a, b))
+     ])
+ 
++    # The fields are disjoint, so OR and XOR pack the same bits as ADD.
++    # Require both producers to die to avoid extending shared live ranges.
++    for op in ('ior', 'ixor'):
++        lower_fsign.append((
++            (op, ('ishl(is_used_once)', 'a@32', s),
++             ('iand(is_used_once)', 'b@32', ~mask)),
++            ('bfi', mask, a, b), 'verx10 == 300'))
++
+ lower_fsign.extend([
+     # Late multiplication handling
+     (('iadd', ('imul_32x16(is_only_used_by_iadd)', a, b), c),
+@@ -75,15 +83,18 @@ lower_fsign.extend([
+ ])
+ 
+ # Fuse iadd+ishl. Prefer imad over umad so we can fold more modifiers.
+-for i in range(2, 14):
++for i in range(2, 15):
+     lower_fsign.extend([
+         (('iadd', ('ishl(is_only_used_by_iadd)', 'b@32', i), c),
+-         ('imad_32x16_intel', b, 1 << i, c)),
++         ('imad_32x16_intel', b, 1 << i, c),
++         'verx10 == 300' if i == 14 else 'true'),
+     ])
+ 
++# 2^15 fits only the unsigned multiplier. Match 15 explicitly, not
++# the last shift from the signed loop.
+ lower_fsign.extend([
+-    (('iadd', ('ishl(is_only_used_by_iadd)', 'b@32', i), c),
+-     ('umad_32x16_intel', b, 1 << 15, c)),
++    (('iadd', ('ishl(is_only_used_by_iadd)', 'b@32', 15), c),
++     ('umad_32x16_intel', b, 1 << 15, c), 'verx10 == 300'),
+ ])
+ 
+ lower_bool = [
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index 2591030..57820de 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -10,6 +10,7 @@
+ #include "jay_ir.h"
+ #include "jay_private.h"
+ #include "jay_test.h"
++#include "nir_builder.h"
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -357,3 +358,51 @@ TEST_F(Optimizer, BogusCopyprop)
+       jay_XOR(b, JAY_TYPE_U32, out, wx, uflag);
+    });
+ }
++
++static void
++check_shift(nir_op op, unsigned shift, unsigned mask, unsigned ver,
++            nir_op expected, bool shared = false)
++{
++   static const nir_shader_compiler_options options = {};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "shift");
++   nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++   nir_def *y = nir_channel(&b, nir_load_workgroup_id(&b), 0);
++   nir_def *low = mask ? nir_iand_imm(&b, y, mask) : y;
++   if (shared)
++      nir_store_shared(&b, low, nir_imm_int(&b, 4));
++   nir_def *result = nir_build_alu2(&b, op, nir_ishl_imm(&b, x, shift), low);
++   auto *store = nir_store_shared(&b, result, nir_imm_int(&b, 0));
++   jay_nir_lower_fsign(b.shader, ver);
++   auto *alu = nir_def_as_alu(store->src[0].ssa);
++   ASSERT_NE(alu, nullptr);
++   EXPECT_EQ(alu->op, expected);
++   if (alu->op == nir_op_bfi) {
++      EXPECT_EQ(nir_src_as_uint(alu->src[0].src), ~mask);
++      EXPECT_EQ(alu->src[1].src.ssa, x);
++      EXPECT_EQ(alu->src[2].src.ssa, y);
++   } else if (alu->op != op) {
++      EXPECT_EQ(nir_src_as_uint(alu->src[1].src), 1u << shift);
++   }
++   ralloc_free(b.shader);
++}
++
++TEST(JayShift, MultiplyAdd)
++{
++   for (unsigned s : {13u, 14u, 15u, 16u})
++      check_shift(nir_op_iadd, s, 0, 300,
++                  s < 15 ? nir_op_imad_32x16_intel :
++                  s == 15 ? nir_op_umad_32x16_intel : nir_op_iadd);
++   check_shift(nir_op_iadd, 15, 0, 200, nir_op_iadd);
++}
++
++TEST(JayShift, Pack)
++{
++   for (nir_op op : {nir_op_ior, nir_op_ixor}) {
++      for (unsigned s = 1; s <= 30; s++)
++         check_shift(op, s, (1u << s) - 1, 300, nir_op_bfi);
++      check_shift(op, 8, 0xff, 300, op, true);
++      check_shift(op, 8, 0x1ff, 300, op);
++      check_shift(op, 8, 0xff, 200, op);
++   }
++}
+-- 
+2.43.0
+

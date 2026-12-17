@@ -1,8 +1,16 @@
 # The Performance Series for Mesa 26.3.2
 
-The 27 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+The 28 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
+
+## Experimental Xe3 shader optimization (0028)
+
+Jay can fold a 32-bit left shift by 14 or 15 followed by addition into a multiply-add. The old unsigned rule matched shift 13 again. For bit packing, Jay can now use the same bit-field insert as for addition when OR or XOR combines a shifted high field with exactly the complementary low mask. Both intermediate values must have a single use.
+
+These rules apply to all Jay clients on Xe3 (`verx10 == 300`), independently of the engine settings below. The earlier measurements exclude 0028. The patch applied to Mesa 26.3.1 and all 21 Jay tests passed there, including the two new lowering tests. Final machine code and frame times remain unverified.
+
+To isolate 0028 on Arc G3 Extreme, compare two perf builds with and without that patch. Use separate warmed shader caches, a fixed power limit and resolution, and the same replay with frame generation and frame caps off. Alternate runs and compare GPU time, median frame time and 1% lows. Check matching captures for rendering differences.
 
 ## What Is On Without a Switch
 
