@@ -1,0 +1,257 @@
+From b3a0411e7b5f8b8fcefa4c502d5919d31bf419b8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 17 Dec 2026 07:25:35 +0000
+Subject: [PATCH] jay: try critical-path scheduling after register allocation
+ on Xe3
+
+Rank ready instructions by remaining dependency latency in both directions. Retain the original schedule unless a candidate strictly improves estimated issue time. Skip work at the dependency or throughput lower bound.
+---
+ src/intel/compiler/jay/jay_schedule.c         |  52 +++++++
+ .../compiler/jay/test/test-optimizer.cpp      | 136 ++++++++++++++++++
+ 2 files changed, 188 insertions(+)
+
+diff --git a/src/intel/compiler/jay/jay_schedule.c b/src/intel/compiler/jay/jay_schedule.c
+index b6b6874..f2b77bd 100644
+--- a/src/intel/compiler/jay/jay_schedule.c
++++ b/src/intel/compiler/jay/jay_schedule.c
+@@ -51,6 +51,7 @@ enum sched_mode {
+    BACKWARD = 0x1, /* Forward if unset */
+    LATENCY = 0x2,
+    PRESSURE = 0x4,
++   CRITICAL = 0x8,
+ };
+ 
+ struct sched_block {
+@@ -78,6 +79,7 @@ struct sched_ctx {
+ 
+    struct sched_block *blocks;
+    uint32_t *cycle_ready;
++   uint32_t *path;
+ 
+    /* For post-spill scheduling, register demand limits */
+    int32_t demand_limit[JAY_NUM_SSA_FILES];
+@@ -306,6 +308,31 @@ ready_cycle(struct sched_ctx *s, bool backward, uint32_t node)
+    return cycle;
+ }
+ 
++/* Original node numbers are topological. Walk away from the far end
++ * of the block to compute the longest remaining dependency chain. A weak
++ * edge enforces issue order only. Strong edges cost the producer latency,
++ * including when traversing from consumers towards producers.
++ */
++static uint32_t
++rank_paths(struct sched_ctx *s, struct sched_block *block, bool backward)
++{
++   struct jay_dag *dag = backward ? &s->dag : &s->dag_t;
++   uint32_t longest = 0;
++   for (uint32_t i = block->first; i <= block->last; i++) {
++      uint32_t node = backward ? i : block->last - (i - block->first);
++      uint32_t path = 0;
++      jay_dag_foreach_edge(dag, node, edge) {
++         uint32_t producer = backward ? edge->node : node;
++         unsigned cost = edge->strong ?
++            jay_latency(s->func->shader, s->insts[producer], s->phase < POSTACC) : 1;
++         path = MAX2(path, cost + s->path[edge->node]);
++      }
++      s->path[node] = path;
++      longest = MAX2(longest, path);
++   }
++   return longest + 1;
++}
++
+ static int32_t
+ choose_inst(struct sched_ctx *s, enum sched_mode mode)
+ {
+@@ -360,6 +387,10 @@ choose_inst(struct sched_ctx *s, enum sched_mode mode)
+                   (ready_cycle(s, mode & BACKWARD, *head) - s->cycle);
+       }
+ 
++      if (score == min_score && best >= 0 && (mode & CRITICAL) &&
++          s->path[*head] < s->path[best])
++         continue;
++
+       if (score <= min_score) {
+          best = *head;
+          min_score = score;
+@@ -585,6 +616,8 @@ pass(jay_function *f)
+ 
+    sctx.insts = linear_alloc_array(linctx, jay_inst *, nr_inst);
+    sctx.cycle_ready = linear_zalloc_array(linctx, uint32_t, nr_inst);
++   if (sctx.phase >= POSTRA && f->shader->devinfo->verx10 == 300)
++      sctx.path = linear_alloc_array(linctx, uint32_t, nr_inst);
+    sctx.blocks = linear_zalloc_array(linctx, struct sched_block, f->num_blocks);
+    jay_dag_init(&sctx.dag, memctx, nr_inst);
+    jay_dag_iterator_init(&sctx.it, &sctx.dag);
+@@ -657,6 +690,25 @@ pass(jay_function *f)
+          }
+       } else {
+          schedule_block(block, &sctx, memctx, LATENCY);
++
++         /* Keep the ordinary candidate. Only spend extra compile time on
++          * blocks with stalls, and stop at one issue per cycle. Each trial
++          * uses the same physical hazards and must strictly beat the best.
++          */
++         struct sched_block *info = &sctx.blocks[block->index];
++         unsigned count = info->last + 1 - info->first;
++         if (sctx.path && count >= 4 && info->latency > count) {
++            /* No legal ordering can beat the longest chain or issue count. */
++            unsigned chain = rank_paths(&sctx, info, false);
++            unsigned bound = MAX2(count, chain);
++            if (info->latency <= bound)
++               continue;
++            schedule_block(block, &sctx, memctx, LATENCY | CRITICAL);
++            if (info->latency > bound) {
++               rank_paths(&sctx, info, true);
++               schedule_block(block, &sctx, memctx, BACKWARD | LATENCY | CRITICAL);
++            }
++         }
+       }
+    }
+ 
+diff --git a/src/intel/compiler/jay/test/test-optimizer.cpp b/src/intel/compiler/jay/test/test-optimizer.cpp
+index 57820de..bf5173a 100644
+--- a/src/intel/compiler/jay/test/test-optimizer.cpp
++++ b/src/intel/compiler/jay/test/test-optimizer.cpp
+@@ -406,3 +406,139 @@ TEST(JayShift, Pack)
+       check_shift(op, 8, 0xff, 200, op);
+    }
+ }
++
++/* The unit tests link the scheduler without the full compiler entry point. */
++int jay_debug = 0;
++
++TEST(JaySchedule, HideDependentAdds)
++{
++   void *ctx = ralloc_context(NULL);
++   jay_builder *b = jay_test_builder(ctx);
++   auto *s = b->shader;
++   auto *dev = const_cast<intel_device_info *>(s->devinfo);
++   dev->ver = 30;
++   dev->verx10 = 300;
++   s->post_ra = true;
++   s->num_regs[GPR] = 32;
++   auto reg = [](unsigned i) { return jay_bare_reg(GPR, i); };
++   for (unsigned i = 4; i < 12; ++i)
++      jay_ADD(b, JAY_TYPE_U32, reg(i), reg(0), reg(1));
++   auto *producer = jay_ADD(b, JAY_TYPE_U32, reg(2), reg(0), reg(1));
++   auto *consumer = jay_ADD(b, JAY_TYPE_U32, reg(3), reg(2), reg(1));
++   jay_schedule(s);
++   unsigned count = 0;
++   jay_foreach_function(s, f) {
++      jay_foreach_inst_in_func(f, block, I) {
++         if (count == 0) {
++            EXPECT_EQ(I, producer);
++         }
++         if (count == 9) {
++            EXPECT_EQ(I, consumer);
++         }
++         count++;
++      }
++   }
++   EXPECT_EQ(count, 10u);
++   ralloc_free(ctx);
++}
++
++/* Exercise RAW, WAR and WAW dependencies with deterministic register reuse.
++ * Both platforms use the same latency model for these SIMD32 integer adds.
++ */
++TEST(JaySchedule, RegisterReuse)
++{
++   unsigned improved = 0;
++   uint64_t total[2] = {};
++   for (unsigned seed = 1; seed <= 512; ++seed) {
++      unsigned cycles[2] = {};
++      for (unsigned variant = 0; variant < 2; ++variant) {
++         void *ctx = ralloc_context(NULL);
++         jay_builder *b = jay_test_builder(ctx);
++         auto *s = b->shader;
++         auto *dev = const_cast<intel_device_info *>(s->devinfo);
++         dev->ver = variant ? 30 : 20;
++         dev->verx10 = 10 * dev->ver;
++         s->post_ra = true;
++         s->post_acc = true;
++         s->num_regs[GPR] = 32;
++         unsigned state = seed;
++         auto next = [&]() {
++            state = state * 1664525u + 1013904223u;
++            return (state >> 16) % (8 + seed % 25);
++         };
++         uint32_t expected[32], actual[32], ready[32] = {};
++         for (unsigned i = 0; i < 32; i++)
++            expected[i] = actual[i] = 0x9e3779b9u * (i + seed);
++         for (unsigned i = 0; i < 64; ++i) {
++            unsigned x = next(), y = next(), z = next();
++            jay_ADD(b, JAY_TYPE_U32, jay_bare_reg(GPR, z),
++                    jay_bare_reg(GPR, x), jay_bare_reg(GPR, y));
++            expected[z] = expected[x] + expected[y];
++         }
++         jay_schedule(s);
++         unsigned cycle = 0, count = 0;
++         jay_foreach_function(s, f) {
++            jay_foreach_inst_in_func(f, block, I) {
++               unsigned x = I->src[0].reg, y = I->src[1].reg, z = I->dst.reg;
++               cycle = MAX2(cycle, MAX3(ready[x], ready[y], ready[z]));
++               ready[z] = cycle + jay_latency(s, I, false);
++               actual[z] = actual[x] + actual[y];
++               cycle++;
++               count++;
++            }
++         }
++         EXPECT_EQ(count, 64u);
++         EXPECT_EQ(memcmp(actual, expected, sizeof(actual)), 0) << seed;
++         cycles[variant] = cycle;
++         total[variant] += cycle;
++         ralloc_free(ctx);
++      }
++      EXPECT_LE(cycles[1], cycles[0]) << seed;
++      improved += cycles[1] < cycles[0];
++   }
++   EXPECT_GT(improved, 0u);
++   printf("Improved %u, cycles %llu -> %llu\n", improved,
++          (unsigned long long)total[0], (unsigned long long)total[1]);
++}
++
++TEST(JaySchedule, StartSamplerBeforeShorterChain)
++{
++   void *ctx = ralloc_context(NULL);
++   jay_builder *b = jay_test_builder(ctx);
++   auto *s = b->shader;
++   auto *dev = const_cast<intel_device_info *>(s->devinfo);
++   dev->ver = 30;
++   dev->verx10 = 300;
++   s->post_ra = true;
++   s->post_acc = true;
++   s->num_regs[GPR] = 32;
++   auto reg = [](unsigned i) { return jay_bare_reg(GPR, i); };
++   jay_ADD(b, JAY_TYPE_U32, reg(2), reg(0), reg(1));
++   jay_ADD(b, JAY_TYPE_U32, reg(3), reg(2), reg(1));
++   /* A pure sampler read with one payload register and one result. */
++   auto *read = jay_alloc_inst(b, JAY_OPCODE_SEND, 4, sizeof(jay_send_info));
++   read->type = JAY_TYPE_U32;
++   read->dst = reg(4);
++   read->src[2] = reg(0);
++   jay_set_send_type_0(read, JAY_TYPE_U32);
++   jay_set_send_type_1(read, JAY_TYPE_U32);
++   jay_set_send_sfid(read, GEN_SFID_SAMPLER);
++   jay_set_send_pure(read, true);
++   jay_builder_insert(b, read);
++   auto *use = jay_ADD(b, JAY_TYPE_U32, reg(5), reg(4), reg(1));
++   jay_schedule(s);
++   unsigned count = 0;
++   jay_foreach_function(s, f) {
++      jay_foreach_inst_in_func(f, block, I) {
++         if (count == 0) {
++            EXPECT_EQ(I, read);
++         }
++         if (count == 3) {
++            EXPECT_EQ(I, use);
++         }
++         count++;
++      }
++   }
++   EXPECT_EQ(count, 4u);
++   ralloc_free(ctx);
++}
+-- 
+2.43.0
+

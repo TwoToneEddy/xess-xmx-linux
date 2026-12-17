@@ -1,6 +1,6 @@
 # The Performance Series for Mesa 26.3.2
 
-The 28 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
+The 29 patches in this folder change how Mesa's Intel Vulkan driver (ANV) and its shader compiler Jay compile the shaders of D3D12 games that run on vkd3d-proton, and the time slice the GPU's scheduler gives their queues. They are this project's own work and not part of Mesa. CI applies them on top of the unpatched recipe (the `mesa-26.3.2` release tarball and `patches/mesa-26.3/0006` to `0010`) and builds `lib/mesa-perf-26.3.2/libvulkan_intel.so` (job `mesa`, entry `perf-26.3.2`). The build has none of the XMX patches: `VK_LAYER_XESS_xmx` runs XeSS's kernels next to it, as next to the unpatched build.
 
 `install.sh` makes this build the session's driver on Xe3 (`perf` mode, [docs/drivers.md](../../docs/drivers.md)). This page is for whoever maintains the series: what is on, the switch of each part, each patch and where it comes from, and how it was checked.
 
@@ -10,7 +10,15 @@ Jay can fold a 32-bit left shift by 14 or 15 followed by addition into a multipl
 
 These rules apply to all Jay clients on Xe3 (`verx10 == 300`), independently of the engine settings below. The earlier measurements exclude 0028. The patch applied to Mesa 26.3.1 and all 21 Jay tests passed there, including the two new lowering tests. Final machine code and frame times remain unverified.
 
-To isolate 0028 on Arc G3 Extreme, compare two perf builds with and without that patch. Use separate warmed shader caches, a fixed power limit and resolution, and the same replay with frame generation and frame caps off. Alternate runs and compare GPU time, median frame time and 1% lows. Check matching captures for rendering differences.
+## Experimental Xe3 instruction scheduling (0029)
+
+After register allocation, Jay normally picks the earliest available instruction and breaks ties by list order. On Xe3 (`verx10 == 300`), the perf driver also tries breaking ties by the length of the remaining dependency chain, first scheduling forwards and then backwards. This can start a texture read early enough to overlap it with independent arithmetic. Both trials follow the existing register and side-effect dependencies. Each must strictly reduce modeled issue cycles to replace the best schedule so far. Trials stop once the block reaches its issue or dependency lower bound. The extra work can increase shader compilation time. All Jay applications on that generation get this change.
+
+On Mesa 26.3.1, all 24 Jay tests passed. The `JaySchedule.RegisterReuse` test generates 512 blocks of 64 SIMD32 integer adds with register reuse. Its control uses the unchanged Xe2 scheduling policy with the same add latencies. A separate run linking the original Xe3 scheduler as the control reproduced the same totals. Modeled issue cycles fell from 114,470 to 111,267 (2.8%). 502 blocks improved, 10 tied, and all final register values matched. Separate tests exercise a sampler read and a dependent pair of adds. These synthetic results measure instruction ordering within blocks. They cannot predict GPU frame time or shader compilation cost in a game.
+
+### Comparing builds
+
+On Arc G3 Extreme, compare perf builds ending at 0027, 0028 and 0029 to isolate each change. Record cold shader compilation time separately. Use separate warmed shader caches, a fixed power limit and resolution, and the same replay with frame generation and frame caps off. Alternate runs and compare GPU time, median frame time and 1% lows. Check matching captures for rendering differences.
 
 ## What Is On Without a Switch
 
