@@ -15,6 +15,30 @@ Notes:      Home of the modern (non-legacy) D3D11/D3D12 API DLL exports.
 #include "Stdafx.h"
 #include "Trace.h"
 
+#include "GpuInfo.h"
+#include <intrin.h>
+
+// GTGeneration for libxell.dll: XeLL accepts an Intel GPU only if GTGeneration holds an XeSS-capable PRODUCT_FAMILY
+// (1270 DG2 ... 1300 PTL, >= 1340; XellDriver.cpp), else "XeLL context creation failed - unsupported device" and the
+// game gets no XeLL context, so it never turns XeSS-FG on (The Witcher 3 4.x, 2026-12-18). XeSS itself keeps the
+// shim's historical gtGen, which its kernel selection was tested with: only a context created from libxell.dll's own
+// code gets the family.
+static void XellFamilyForCaller(INTCDeviceInfo& di, void* ret)
+{
+    HMODULE m = nullptr;
+    wchar_t path[MAX_PATH];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR) ret, &m) || !m)
+        return;
+    DWORD n = GetModuleFileNameW(m, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    const int family = XmxDetectGpu().productFamily;
+    if (_wcsicmp(base, L"libxell.dll") != 0 || family <= 0) return;
+    TraceF("  device info for libxell.dll: GTGeneration %u -> family %d", (unsigned) di.GTGeneration, family);
+    di.GTGeneration = family;
+}
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -423,6 +447,7 @@ HRESULT _INTC_D3D12_CreateDeviceExtensionContext(
     // Hand the device and driver description back through the caller's (older, smaller) INTCExtensionInfo:
     // XeSS and XeLL use these entry points and read GTGeneration and the driver version string from it.
     pExtensionInfo->IntelDeviceInfo        = static_cast<const INTCDeviceInfo&>(extensionInfo1.IntelDeviceInfo);
+    XellFamilyForCaller(pExtensionInfo->IntelDeviceInfo, _ReturnAddress());
     pExtensionInfo->pDeviceDriverDesc      = extensionInfo1.pDeviceDriverDesc;
     pExtensionInfo->pDeviceDriverVersion   = extensionInfo1.pDeviceDriverVersion;
     pExtensionInfo->DeviceDriverBuildNumber = extensionInfo1.DeviceDriverBuildNumber;
@@ -501,6 +526,7 @@ HRESULT _INTC_D3D12_CreateDeviceExtensionContext1(
     }
 
     pExtensionInfo->IntelDeviceInfo        = static_cast<const INTCDeviceInfo&>(extensionInfo1.IntelDeviceInfo);
+    XellFamilyForCaller(pExtensionInfo->IntelDeviceInfo, _ReturnAddress());
     pExtensionInfo->pDeviceDriverDesc      = extensionInfo1.pDeviceDriverDesc;
     pExtensionInfo->pDeviceDriverVersion   = extensionInfo1.pDeviceDriverVersion;
     pExtensionInfo->DeviceDriverBuildNumber = extensionInfo1.DeviceDriverBuildNumber;
@@ -572,6 +598,7 @@ HRESULT _INTC_D3D12_CreateDeviceExtensionContext2(
         return result;
     }
 
+    XellFamilyForCaller(pExtensionInfo->IntelDeviceInfo, _ReturnAddress());
     *ppExtensionContext = pExtensionContext;
 
     return result;
