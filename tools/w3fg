@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+drive="$HOME/.local/share/Steam/steamapps/compatdata/292030/pfx/drive_c"
+dll="$drive/windows/system32/igdext64.dll"
+cfg="$drive/witcher-fg.txt"
+marker="$drive/w3fg-capture.once"
+diag="$here/diagnostic.dll"
+base="$here/previous.dll"
+fail() { echo "$*" >&2; exit 1; }
+mode=${1:-status}
+case "$mode" in
+  status)
+    if cmp -s "$dll" "$diag"; then
+      printf 'Diagnostic shim. Next launch uses '
+      if test -f "$cfg"; then cat "$cfg"; else echo base; fi
+    elif cmp -s "$dll" "$base"; then echo 'Previous shim installed.'
+    else fail 'Unknown shim.'; fi
+    if [[ -e "$marker" ]]; then echo 'One-launch capture armed.'; fi
+    exit;;
+  log)
+    awk '/libxess_fg.dll at /{n=0} {lines[++n]=$0} END{for(i=1;i<=n;i++)print lines[i]}' "$drive/igdext_xefg.log"
+    exit;;
+  help|--help)
+    echo 'w3fg [base | only | tag | backbuffer | hudless | ms | reproject | marker | quietmv | half | double | flipx | flipy | reverse | nojitter | jittery | invertjitter | capture | cancel | log | status | restore | install]'
+    echo 'Use one option per group. Separate groups with spaces. Quit and relaunch after each change.'
+    exit;;
+esac
+pgrep -ix 'witcher3.exe' >/dev/null && fail 'Quit Witcher 3 first.'
+test ! -e "$dll.clawdeck" || fail 'ClawDeck manages this copy. No change made.'
+test -f "$dll" && test ! -L "$dll" || fail 'Unexpected DLL path.'
+(cd "$here"; sha256sum --check --status checksums) || fail 'Backup or diagnostic checksum mismatch.'
+if [[ $mode == restore || $mode == install ]]; then
+  [[ $# == 1 ]] || fail 'Expected one action.'
+  old=$diag; new=$base
+  if [[ $mode == install ]]; then old=$base; new=$diag; fi
+  cmp -s "$dll" "$old" || fail 'Installed DLL does not match expected version. No change made.'
+  temp=$(mktemp "$dll.XXXXXX")
+  trap 'rm -f "$temp"' EXIT
+  install -m 644 "$new" "$temp"
+  cmp "$temp" "$new"
+  mv -fT "$temp" "$dll"
+  cmp "$dll" "$new"
+  rm -f "$cfg" "$marker"
+  echo "$mode complete"
+  exit
+fi
+cmp -s "$dll" "$diag" || fail 'Diagnostic shim is not installed.'
+if [[ $mode == capture || $mode == cancel ]]; then
+  [[ $# == 1 ]] || fail 'Select a profile separately.'
+  if [[ $mode == capture ]]; then
+    (set -C; : > "$marker") || fail 'Capture marker already exists.'
+    echo 'One-launch capture armed.'
+  else
+    rm -f "$marker"
+    echo 'Capture disarmed.'
+  fi
+  exit
+fi
+declare -A used
+for arg in "$@"; do
+  case "$arg" in
+    base) [[ $# == 1 ]] || fail 'Use base on its own.'; group=base;;
+    only|tag) group=display;;
+    backbuffer|hudless) group=ui;;
+    ms) group=time;;
+    reproject|marker|quietmv|half|double|flipx|flipy|reverse) group=motion;;
+    nojitter|jittery|invertjitter) group=jitter;;
+    *) fail 'Unknown option. Try w3fg help.';;
+  esac
+  [[ ! ${used[$group]+yes} ]] || fail "Choose one $group option."
+  used[$group]=1
+done
+temp=$(mktemp "$cfg.XXXXXX")
+trap 'rm -f "$temp"' EXIT
+(IFS=,; echo "$*") > "$temp"
+mv -fT "$temp" "$cfg"
+echo "Next launch uses $*"

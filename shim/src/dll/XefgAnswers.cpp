@@ -3,6 +3,9 @@
 // in by ProxyHook, which XefgHook.cpp calls when it learns of that swap chain.
 #include "XellHook.h"
 
+void WitcherBeforePresent(IDXGISwapChain* sc);
+void WitcherBuffer(IDXGISwapChain* sc, const char* event, HRESULT hr, int cs);
+
 // ---------------------------------------------------------------------------------------------------------------
 // A game's questions to XeSS-FG's swap chain (IGDEXT_XELL_POLLS, on with the low latency)
 //
@@ -225,6 +228,7 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* sc, UINT sync, UINT fla
 {
     const bool outer = !InPresent();
     HRESULT ahr;
+    if (outer && !(flags & DXGI_PRESENT_TEST)) WitcherBeforePresent(sc);
     if (outer && AsyncPresent(sc, sync, flags, nullptr, false, &ahr)) return ahr;
     if (outer) { AnswersTake(sc); g_presentTid = GetCurrentThreadId(); }
     const HRESULT hr = ((PFN_ScPresent) g_scOrig[SC_PRESENT])(sc, sync, flags);
@@ -236,6 +240,7 @@ HRESULT STDMETHODCALLTYPE Hook_ScPresent1(IDXGISwapChain* sc, UINT sync, UINT fl
 {
     const bool outer = !InPresent();
     HRESULT ahr;
+    if (outer && !(flags & DXGI_PRESENT_TEST)) WitcherBeforePresent(sc);
     if (outer && AsyncPresent(sc, sync, flags, pp, true, &ahr)) return ahr;
     if (outer) { AnswersTake(sc); g_presentTid = GetCurrentThreadId(); }
     const HRESULT hr = ((PFN_ScPresent1) g_scOrig[SC_PRESENT1])(sc, sync, flags, pp);
@@ -309,7 +314,9 @@ HRESULT STDMETHODCALLTYPE Hook_ScSetCs(IDXGISwapChain* sc, DXGI_COLOR_SPACE_TYPE
 {
     AsyncFlush();
     AnswersForget();
-    return ((PFN_ScSetCs) g_scOrig[SC_SETCS])(sc, c);
+    HRESULT hr = ((PFN_ScSetCs) g_scOrig[SC_SETCS])(sc, c);
+    WitcherBuffer(sc, "SetColorSpace1", hr, (int)c);
+    return hr;
 }
 HRESULT STDMETHODCALLTYPE Hook_ScSetFs(IDXGISwapChain* sc, BOOL f, IDXGIOutput* o)
 {
@@ -321,13 +328,17 @@ HRESULT STDMETHODCALLTYPE Hook_ScResize(IDXGISwapChain* sc, UINT n, UINT w, UINT
 {
     AsyncFlush();
     AnswersForget();
-    return ((PFN_ScResize) g_scOrig[SC_RESIZE])(sc, n, w, h, f, flags);
+    HRESULT hr = ((PFN_ScResize) g_scOrig[SC_RESIZE])(sc, n, w, h, f, flags);
+    WitcherBuffer(sc, "ResizeBuffers", hr, -1);
+    return hr;
 }
 HRESULT STDMETHODCALLTYPE Hook_ScResize1(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags, const UINT* masks, IUnknown* const* queues)
 {
     AsyncFlush();
     AnswersForget();
-    return ((PFN_ScResize1) g_scOrig[SC_RESIZE1])(sc, n, w, h, f, flags, masks, queues);
+    HRESULT hr = ((PFN_ScResize1) g_scOrig[SC_RESIZE1])(sc, n, w, h, f, flags, masks, queues);
+    WitcherBuffer(sc, "ResizeBuffers1", hr, -1);
+    return hr;
 }
 
 }

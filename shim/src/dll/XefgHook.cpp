@@ -4,6 +4,9 @@
 // IGDEXT_XEFG_LATENCY_FRAMES, FgLatency.h), and what the low latency of XellHook.cpp needs of XeSS-FG: whether frame
 // generation is on, and the swap chain it hands the game (XefgAnswers.cpp).
 #include "XellHook.h"
+#include "WitcherDiag.h"
+#include "WitcherMarker.h"
+#include <atomic>
 #include "FgLatency.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -290,6 +293,84 @@ static void SwapChainAfter()
 // rejects mode 2 without a separate UI texture. Let the SDK select from the
 // actual inputs. Only change calls from the game itself, never an FG bridge.
 static bool g_witcherUI;
+using DebugFeature = int32_t (*)(void*, int32_t, uint32_t, void*);
+static DebugFeature g_fgDebug;
+typedef int32_t (*PFN_XefgUiState)(void* ctx, uint32_t state);
+static PFN_XefgUiState g_fgUiState;
+static WitcherDiag g_diag;
+static WitcherMarker g_marker;
+static std::atomic<IDXGISwapChain*> g_markerChain{nullptr};
+static SRWLOCK g_markerLock = SRWLOCK_INIT;
+static void StartMarker(void* ctx, void* queue)
+{
+    g_markerChain = nullptr;
+    IDXGISwapChain* sc = nullptr;
+    if (g_diag.marker && g_fgGetSc && !g_xefgAsync &&
+        g_fgGetSc(ctx,__uuidof(IDXGISwapChain),(void**)&sc)==0 && sc)
+        ProxyHook(sc);
+    bool attach = sc && g_scVt && *(void***)sc == g_scVt;
+    AcquireSRWLockExclusive(&g_markerLock);
+    bool ready = g_marker.restart(attach ? static_cast<ID3D12CommandQueue*>(queue) : nullptr);
+    if (ready) g_markerChain = sc;
+    ReleaseSRWLockExclusive(&g_markerLock);
+    if (g_diag.marker)
+        FLog("W3 marker filter %s ctx=%p chain=%p queue=%p reproject=%d",
+             ready ? "ready" : "unavailable",ctx,sc,queue,(int)g_diag.reproject);
+    if (sc) sc->Release();
+}
+static void* volatile g_diagCtx;
+#include "WitcherCapture.h"
+static WitcherCapture g_capture;
+static void* g_captureCtx;
+
+static void ReadWitcherDiag()
+{
+    char buf[128] = {};
+    DWORD n = GetEnvironmentVariableA("IGDEXT_W3", buf, sizeof(buf));
+    if (!n)
+    {
+        HANDLE h = CreateFileW(L"C:\\witcher-fg.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            if (!ReadFile(h, buf, sizeof(buf), &n, nullptr)) n = sizeof(buf);
+            CloseHandle(h);
+        }
+    }
+    if (n >= sizeof(buf)) strcpy(buf, "invalid-length");
+    else while (n && (buf[n-1] == '\n' || buf[n-1] == '\r')) buf[--n] = 0;
+    if (!g_diag.parse(buf)) FLog("W3 invalid options '%s', using base", buf);
+    FLog("W3 requested=%s ui=%u debug=%d time=x%d mv=x%g,%g jitter=x%g,%g",
+         *buf ? buf : "base", g_diag.uiMode, g_diag.debug, g_diag.timeScale,
+         g_diag.mx, g_diag.my, g_diag.jx, g_diag.jy);
+}
+
+static void ActivateWitcherDiag(void* ctx)
+{
+    InterlockedExchangePointer(&g_diagCtx, ctx);
+    if (g_diag.uiMode)
+    {
+        const uint32_t compose = g_diag.uiMode == 4;
+        if (g_fgUiState) FLog("W3 composition=%u -> %d", compose, g_fgUiState(ctx, compose));
+        else FLog("W3 composition API unavailable");
+    }
+    if (g_diag.debug >= 0)
+    {
+        if (g_fgDebug) FLog("W3 debug feature %d -> %d", g_diag.debug, g_fgDebug(ctx, g_diag.debug, 1, nullptr));
+        else FLog("W3 debug API unavailable");
+    }
+}
+
+void WitcherBuffer(IDXGISwapChain* sc, const char* event, HRESULT hr, int cs)
+{
+    if (!g_witcherUI || !g_fgLog || !sc) return;
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    HRESULT result = sc->GetDesc(&desc);
+    FLog("W3 %s hr=0x%lx requestedColorSpace=%d GetDesc=0x%lx backbuffer=%ux%u DXGI_FORMAT=%u buffers=%u",
+         event, (unsigned long)hr, cs, (unsigned long)result, desc.BufferDesc.Width, desc.BufferDesc.Height,
+         (unsigned)desc.BufferDesc.Format, desc.BufferCount);
+}
+
 static const void* WitcherInit(const void* params, void* caller, XefgInitParams& copy)
 {
     if (!g_witcherUI || !params || !g_fgVersion) return params;
@@ -301,8 +382,12 @@ static const void* WitcherInit(const void* params, void* caller, XefgInitParams&
     static_assert(offsetof(XefgInitParams, uiMode) == 64);
     if (static_cast<const XefgInitParams*>(params)->uiMode != 2) return params;
     memcpy(&copy, params, offsetof(XefgInitParams, uiMode));
-    copy.uiMode = 0;  // XEFG_SWAPCHAIN_UI_MODE_AUTO
-    FLog("Witcher 3: XeSS-FG 1.3.1 UI mode 2 -> AUTO");
+    g_markerChain = nullptr;
+    InterlockedExchangePointer(&g_diagCtx, nullptr);
+    ReadWitcherDiag();
+    copy.uiMode = g_diag.uiMode;
+    FLog("Witcher 3: XeSS-FG 1.3.1 UI mode 2 -> %u", copy.uiMode);
+    WitcherBuffer(static_cast<IDXGISwapChain*>(copy.pApplicationSwapChain), "init", S_OK, -1);
     return &copy;
 }
 
@@ -316,6 +401,17 @@ static int32_t Hook_XefgInit(void* ctx, void* queue, const void* params)
     params = WitcherInit(params, _ReturnAddress(), copy);
     __try { r = g_fgInit(ctx, queue, params); }
     __finally { SwapChainAfter(); }   // also when the call is left by an exception: the frame latency never stays
+    if (!r && params == &copy)
+    {
+        ActivateWitcherDiag(ctx);
+        StartMarker(ctx, queue);
+        g_captureCtx = nullptr;
+        if (DeleteFileW(L"C:\\w3fg-capture.once"))
+        {
+            g_capture.start(static_cast<ID3D12CommandQueue*>(queue));
+            if (g_capture.queue) g_captureCtx = ctx;
+        }
+    }
     XefgInitAfter(ctx, r);
     return r;
 }
@@ -357,7 +453,6 @@ static int32_t Hook_XefgSetNum(void* ctx, uint32_t n)
 
 // xefgSwapChainTagFrameConstants(ctx, presentId, constants): with XESS_LOG the camera a game hands to XeSS-FG, two
 // frames in a row every 300 (what the header's "row-major" means in practice; FSR_FG=xess builds these itself)
-struct XefgFrameConstants { float view[16], proj[16], jitterX, jitterY, mvScaleX, mvScaleY; uint32_t reset; float renderTime; };
 typedef int32_t (*PFN_XefgTagConstants)(void* ctx, uint32_t id, const XefgFrameConstants* c);
 static PFN_XefgTagConstants g_fgTagConstants;
 struct XefgPresentStatus { uint32_t framesPresented; int32_t frameGenResult; uint32_t enabled; };
@@ -375,13 +470,28 @@ static int32_t Hook_XefgTagConstants(void* ctx, uint32_t id, const XefgFrameCons
             FLog("last present before id %u: framesPresented=%u frameGenResult=%d enabled=%u",
                  id, status.framesPresented, status.frameGenResult, status.enabled);
     }
+    XefgFrameConstants adjusted;
+    if (ctx && ctx == g_diagCtx)
+    {
+        if (g_markerChain && g_diag.reproject && c)
+        {
+            AcquireSRWLockExclusive(&g_markerLock);
+            if (ctx==g_diagCtx && g_markerChain) g_marker.camera.update(id,*c);
+            ReleaseSRWLockExclusive(&g_markerLock);
+        }
+        const auto* raw = c;
+        c = g_diag.apply(c, adjusted);
+        if (raw && c != raw && k % 300 == 1)
+            FLog("W3 raw id %u jitter %.4f,%.4f mvScale %.2f,%.2f renderTime %.6g", id,
+                 raw->jitterX, raw->jitterY, raw->mvScaleX, raw->mvScaleY, raw->renderTime);
+    }
     if (g_fgLog && c && (k % 300 == 0 || k % 300 == 1))
     {
         char b[1024]; int o = 0;
         for (int i = 0; i < 16; ++i) o += snprintf(b + o, sizeof(b) - o, "%s%.5g", i ? (i % 4 ? " " : " | ") : "", c->view[i]);
         o += snprintf(b + o, sizeof(b) - o, "   proj ");
         for (int i = 0; i < 16; ++i) o += snprintf(b + o, sizeof(b) - o, "%s%.5g", i ? (i % 4 ? " " : " | ") : "", c->proj[i]);
-        FLog("constants #%ld id %u: view %s; jitter %.3f,%.3f mvScale %.1f,%.1f reset %u renderTime %.6g", k, id, b,
+        FLog("constants #%ld id %u: view %s; jitter %.3f,%.3f mvScale %.7g,%.7g reset %u renderTime %.6g", k, id, b,
              c->jitterX, c->jitterY, c->mvScaleX, c->mvScaleY, c->reset, c->renderTime);
     }
     return g_fgTagConstants(ctx, id, c);
@@ -392,8 +502,49 @@ static int32_t Hook_XefgTagConstants(void* ctx, uint32_t id, const XefgFrameCons
 struct XefgResData { uint32_t type, validity, baseX, baseY, w, h; ID3D12Resource* res; uint32_t state; };
 typedef int32_t (*PFN_XefgTagRes)(void* ctx, void* cl, uint32_t id, const XefgResData* d);
 static PFN_XefgTagRes g_fgTagRes;
+
+// This game's native path submits the tagged command list before presenting
+// the same frame. Queue the private dispatch and the SDK copy in that gap.
+void WitcherBeforePresent(IDXGISwapChain* sc)
+{
+    if (sc != g_markerChain || !sc) return;
+    AcquireSRWLockExclusive(&g_markerLock);
+    if (sc == g_markerChain && g_marker.pending)
+    {
+        const bool ok = g_marker.submit([](ID3D12GraphicsCommandList* cl, ID3D12Resource* output,
+                                           UINT id, UINT w, UINT h) {
+            XefgResData copy = {2,1,0,0,w,h,output,0xc0};
+            int32_t r = g_fgTagRes(g_diagCtx,cl,id,&copy);
+            if (r || g_marker.sequence < 3 || id % 300 == 0)
+                FLog("W3 marker filtered id %u size %ux%u camera=%d SDK tag -> %d",
+                     id,w,h,(int)g_marker.reconstructed,r);
+            return r == 0;
+        });
+        if (!ok) FLog("W3 marker submit failed, resuming native tags");
+    }
+    ReleaseSRWLockExclusive(&g_markerLock);
+}
 static int32_t Hook_XefgTagRes(void* ctx, void* cl, uint32_t id, const XefgResData* d)
 {
+    if (ctx && ctx == g_captureCtx && d && d->validity == 1 && !d->baseX && !d->baseY)
+        g_capture.tag(id, d->type, static_cast<ID3D12GraphicsCommandList*>(cl), d->res, d->state, d->w, d->h);
+    if (g_markerChain && g_diag.reproject && ctx && ctx==g_diagCtx && d && d->type==1 &&
+        d->state==0xe0 && d->validity==1 && !d->baseX && !d->baseY)
+    {
+        AcquireSRWLockExclusive(&g_markerLock);
+        if (g_markerChain && ctx==g_diagCtx)
+            g_marker.stageDepth(static_cast<ID3D12GraphicsCommandList*>(cl),d->res,d->w,d->h,id);
+        ReleaseSRWLockExclusive(&g_markerLock);
+    }
+    if (g_markerChain && ctx && ctx == g_diagCtx && d && d->type == 2 && d->validity == 1 &&
+        d->state == 0xc0 && !d->baseX && !d->baseY)
+    {
+        AcquireSRWLockExclusive(&g_markerLock);
+        bool staged = g_markerChain && ctx==g_diagCtx && g_marker.stage(static_cast<ID3D12GraphicsCommandList*>(cl), d->res, d->w, d->h, id);
+        ReleaseSRWLockExclusive(&g_markerLock);
+        if (staged) return 0;
+        if (id < 3 || id % 300 == 0) FLog("W3 marker bypass id %u", id);
+    }
     int32_t r = g_fgTagRes(ctx, cl, id, d);
     if (g_fgLog && d)
     {
@@ -414,10 +565,9 @@ static int32_t Hook_XefgTagRes(void* ctx, void* cl, uint32_t id, const XefgResDa
     }
     return r;
 }
-typedef int32_t (*PFN_XefgUiState)(void* ctx, uint32_t state);
-static PFN_XefgUiState g_fgUiState;
 static int32_t Hook_XefgUiState(void* ctx, uint32_t state)
 {
+    if (ctx && ctx == g_diagCtx && g_diag.uiMode) state = g_diag.uiMode == 4;
     int32_t r = g_fgUiState(ctx, state);
     FLog("xefgSwapChainSetUiCompositionState(%u) -> %d", state, r);
     return r;
@@ -430,6 +580,13 @@ static int32_t Hook_XefgSetEnabled(void* ctx, uint32_t enable)
 {
     const int32_t r = g_fgSetEnabled(ctx, enable);
     if (r == 0) { g_fgSource = "xefgSwapChainSetEnabled"; InterlockedExchange(&g_fgState, enable != 0); }
+    if (r == 0 && ctx && ctx == g_diagCtx && g_markerChain && !enable)
+    {
+        AcquireSRWLockExclusive(&g_markerLock);
+        g_marker.camera = {};
+        g_marker.depthPitch = 0;
+        ReleaseSRWLockExclusive(&g_markerLock);
+    }
     if (r == 0 && enable) ProxyFromContext(ctx);
     FgEvent("xefgSwapChainSetEnabled(%u) -> %d", enable, r);
     return r;
@@ -561,6 +718,7 @@ static bool XefgInstallHooks()
         char path[MAX_PATH] = {}; GetModuleFileNameA(m, path, MAX_PATH);
         FgEvent("libxess_fg.dll at %p: %s", m, path);
         g_getPresentStatus = (GetPresentStatus)GetProcAddress(m, "xefgSwapChainGetLastPresentStatus");
+        g_fgDebug = (DebugFeature)GetProcAddress(m, "xefgSwapChainEnableDebugFeature");
         g_fgVersion = (FgGetVersion)GetProcAddress(m, "xefgSwapChainGetVersion");
         g_fgSetLog = (PFN_XefgSetLog) GetProcAddress(m, "xefgSwapChainSetLoggingCallback");
         g_fgGetInit = (PFN_XefgGetInit) GetProcAddress(m, "xefgSwapChainD3D12GetInitializationParameters");
@@ -623,7 +781,7 @@ void StartXefgHook()
     char b[8];
     g_witcherUI = g_witcherGame && !(GetEnvironmentVariableA("IGDEXT_XEFG_AUTO_UI", b, sizeof(b)) == 1 && b[0] == '0');
     if (GetEnvironmentVariableA("XMX_OVERLAY_FG", overlayFG, MAX_PATH) >= MAX_PATH) overlayFG[0] = 0;
-    g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
+    g_fgLog = g_witcherUI || (GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b));
     bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
     g_fgVendor = raise && !(GetEnvironmentVariableA("IGDEXT_XEFG_VENDOR", b, sizeof(b)) > 0 && atoi(b) == 0);
     g_latSwitch = fglat::ReadLatencySwitch();
