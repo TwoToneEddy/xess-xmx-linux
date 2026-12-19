@@ -31,9 +31,9 @@
 // to the render-submit timing buffers (guard pages), to work out the undocumented buffer layout. IGDEXT_XELL_TELEMETRY=1
 // additionally answers GetDisplayTelemetry with a zeroed buffer instead of E_NOTIMPL. The probe is in a debug build only
 // (IGDEXT_DEBUG: the debug package's igdext64.dll, tools/xell-probe.sh). Without IGDEXT_XELL_PROBE, and in a regular
-// build, nothing here is active and every function answers "not supported", as before.
+// build, the driver probe is inactive. The Witcher 3 workaround below only affects Wine detection.
 #include "Stdafx.h"
-#include "Trace.h"
+#include "XellHook.h"
 #include "LdrNotify.h"
 #include <cstdio>
 #include <cstdint>
@@ -121,6 +121,102 @@ uint8_t* GuardedBuffer(size_t size)
 }
 
 
+namespace
+{
+// Replace one entry of a module's import address table. Walks the PE import directory of the mapped image.
+bool PatchImport(HMODULE mod, const char* dllName, const char* funcName, void* hook, void** orig)
+{
+    auto base = (uint8_t*)mod;
+    auto dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto nt = (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+    for (auto desc = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); desc->Name; ++desc)
+    {
+        if (_stricmp((const char*)(base + desc->Name), dllName) != 0) continue;
+        if (!desc->OriginalFirstThunk) return false;  // resolved pointers are not name RVAs
+        auto names = (IMAGE_THUNK_DATA64*)(base + desc->OriginalFirstThunk);
+        auto iat = (IMAGE_THUNK_DATA64*)(base + desc->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++iat)
+        {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
+            if (strcmp((const char*)byName->Name, funcName) != 0) continue;
+            DWORD old;
+            if (!VirtualProtect(iat, sizeof(*iat), PAGE_READWRITE, &old)) return false;
+            if (orig) *orig = (void*)iat->u1.Function;
+            iat->u1.Function = (ULONGLONG)hook;
+            VirtualProtect(iat, sizeof(*iat), old, &old);
+            return true;
+        }
+    }
+    return false;
+}
+
+// GE-Proton hides Wine exports for Witcher 3 to keep graphics options available.
+// Only XeLL needs to see Wine so it can choose its cross-vendor latency path.
+// Look up the actual function in the loaded ntdll, without changing its exports.
+FARPROC WineVersionExport(HMODULE ntdll)
+{
+    auto base = reinterpret_cast<const BYTE*>(ntdll);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    auto exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+    auto names = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+    auto ordinals = reinterpret_cast<const WORD*>(base + exports->AddressOfNameOrdinals);
+    auto functions = reinterpret_cast<const DWORD*>(base + exports->AddressOfFunctions);
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i)
+    {
+        if (strcmp(reinterpret_cast<const char*>(base + names[i]), "wine_get_version")) continue;
+        if (ordinals[i] >= exports->NumberOfFunctions) return nullptr;
+        DWORD rva = functions[ordinals[i]];
+        if (!rva || rva >= nt->OptionalHeader.SizeOfImage || rva - dir.VirtualAddress < dir.Size)
+            return nullptr;  // missing or forwarded
+        return reinterpret_cast<FARPROC>(reinterpret_cast<uintptr_t>(ntdll) + rva);
+    }
+    return nullptr;
+}
+
+HMODULE g_ntdll = nullptr;
+FARPROC g_wineVersion = nullptr;
+volatile LONG g_versionSeen = 0;
+
+FARPROC WINAPI WitcherXellGetProcAddress(HMODULE m, LPCSTR name)
+{
+    if (m == g_ntdll && !IS_INTRESOURCE(name) && !strcmp(name, "wine_get_version"))
+    {
+        if (!InterlockedExchange(&g_versionSeen, 1))
+            TraceF("XeLL: exposed wine_get_version to libxell.dll only");
+        return g_wineVersion;
+    }
+    return GetProcAddress(m, name);
+}
+}
+
+// Witcher imports libxell.dll at startup. Install synchronously before the game
+// creates its context, rather than waiting for the sleep/marker hook thread.
+void StartWitcherXell(const char* exe)
+{
+    const char* slash = strrchr(exe, '\\');
+    g_witcherGame = !_stricmp(slash ? slash + 1 : exe, "witcher3.exe");
+    if (!g_witcherGame || ProbeVersion() > 0) return;
+    char setting[2] = {};
+    if (GetEnvironmentVariableA("IGDEXT_XELL_WINE", setting, sizeof(setting)) == 1 && setting[0] == '0') return;
+    HMODULE lib = GetModuleHandleW(L"libxell.dll");
+    g_ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!lib || !g_ntdll || GetProcAddress(g_ntdll, "wine_get_version")) return;
+    g_wineVersion = WineVersionExport(g_ntdll);
+    if (!g_wineVersion) { TraceF("XeLL: no wine_get_version export in ntdll"); return; }
+    if (!SelfModule(GET_MODULE_HANDLE_EX_FLAG_PIN) ||
+        !PatchImport(lib, "KERNEL32.dll", "GetProcAddress", (void*)WitcherXellGetProcAddress, nullptr))
+        TraceF("XeLL: failed to install Witcher 3 Wine detection hook");
+    else TraceF("XeLL: installed Witcher 3 Wine detection hook in libxell.dll");
+}
+
 #ifdef IGDEXT_DEBUG
 // ---- hiding wine_get_version from libxell.dll ----------------------------------------------------------------------
 namespace
@@ -138,37 +234,6 @@ FARPROC WINAPI XellGetProcAddress(HMODULE m, LPCSTR name)
         return nullptr;
     }
     return g_realGetProcAddress(m, name);
-}
-
-// Replace one entry of a module's import address table. Walks the PE import directory of the mapped image.
-bool PatchImport(HMODULE mod, const char* dllName, const char* funcName, void* hook, void** orig)
-{
-    auto base = (uint8_t*)mod;
-    auto dos = (IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto nt = (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return false;
-    for (auto desc = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); desc->Name; ++desc)
-    {
-        if (_stricmp((const char*)(base + desc->Name), dllName) != 0) continue;
-        auto names = (IMAGE_THUNK_DATA64*)(base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-        auto iat = (IMAGE_THUNK_DATA64*)(base + desc->FirstThunk);
-        for (; names->u1.AddressOfData; ++names, ++iat)
-        {
-            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
-            auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
-            if (strcmp((const char*)byName->Name, funcName) != 0) continue;
-            DWORD old;
-            if (!VirtualProtect(iat, sizeof(*iat), PAGE_READWRITE, &old)) return false;
-            if (orig) *orig = (void*)iat->u1.Function;
-            iat->u1.Function = (ULONGLONG)hook;
-            VirtualProtect(iat, sizeof(*iat), old, &old);
-            return true;
-        }
-    }
-    return false;
 }
 
 void HideWineFrom(HMODULE libxell)

@@ -83,10 +83,11 @@ const char* SafeStr(const void* p, char* buf, size_t cap)
 // docs/dev/debugging.md are only in a debug build (IGDEXT_DEBUG, the debug package's igdext64.dll); the trace names any
 // other IGDEXT_* variable that is set, one of those switches or a misspelt name (common/unread_env.h).
 static const char* const kReadSwitches[] = { "IGDEXT_TRACE", "IGDEXT_GMD", "IGDEXT_FORCE_FALLBACK", "IGDEXT_IGNORE_FAILED",
-    "IGDEXT_XELL_LOG", "IGDEXT_XELL_FIXCAP", "IGDEXT_XELL_KEEPCAP", "IGDEXT_XELL_CAP", "IGDEXT_XELL_CHECK", "IGDEXT_XELL_POLLS",
+    "IGDEXT_XEFG_AUTO_UI", "IGDEXT_XELL_WINE", "IGDEXT_XELL_LOG", "IGDEXT_XELL_FIXCAP", "IGDEXT_XELL_KEEPCAP", "IGDEXT_XELL_CAP", "IGDEXT_XELL_CHECK", "IGDEXT_XELL_POLLS",
     "IGDEXT_XEFG_LOG", "IGDEXT_XEFG_ASYNC", fglat::kLatencySwitch, fglat::kImagesSwitch };
 #endif
 
+void StartWitcherXell(const char* exe);
 void StartXellHook();
 void StartXefgHook();
 #ifdef IGDEXT_DEBUG
@@ -103,6 +104,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
         TraceF("==== igdext64 (tracing build) attached to %s", exe);
         if (TraceOn()) LogUnreadEnv("IGDEXT_", kReadSwitches, sizeof(kReadSwitches) / sizeof(kReadSwitches[0]), "igdext64.dll", TraceF);
 #endif
+        StartWitcherXell(exe);
         StartXellHook();
         StartXefgHook();
 #ifdef IGDEXT_DEBUG
