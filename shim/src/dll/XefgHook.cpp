@@ -26,7 +26,7 @@ typedef int32_t (*PFN_XefgGetInit)(void* ctx, void* params);
 #pragma pack(push, 8)
 struct XefgProps { uint32_t requiredDescriptorCount; uint64_t tempBufferHeapSize, tempTextureHeapSize, constantBufferSize; uint32_t maxSupportedInterpolations; };
 struct XefgInitParams { void* pApplicationSwapChain; uint32_t initFlags, maxInterpolatedFrames, creationNodeMask, visibleNodeMask;
-                        uint8_t rest[64]; };
+                        uint8_t heapsAndLibrary[40]; uint32_t uiMode; uint8_t reserved[20]; };
 #pragma pack(pop)
 static PFN_XefgCreate g_fgCreate; static PFN_XefgInit g_fgInit; static PFN_XefgSetNum g_fgSetNum;
 // xefgSwapChainD3D12GetSwapChainPtr(ctx, riid, ppSwapChain): the swap chain the game presents to (ProxyHook)
@@ -192,7 +192,7 @@ static void XefgInitBefore(const char* name, void* ctx, const void* params)
     uint32_t want = params ? ((const XefgInitParams*) params)->maxInterpolatedFrames : 0;
     FLog("%s: game asks maxInterpolatedFrames %u%s, init flags 0x%x, ui mode %u", name, want,
          want == 0xFFFFFFFFu ? " (maximum supported)" : "", params ? ((const XefgInitParams*) params)->initFlags : 0u,
-         params ? *(const uint32_t*) (((const XefgInitParams*) params)->rest + 40) : 0u);
+         params ? ((const XefgInitParams*) params)->uiMode : 0u);
 }
 static void XefgInitAfter(void* ctx, int32_t r)
 {
@@ -266,12 +266,36 @@ static void SwapChainAfter()
     if (!fglat::End(g_latBracket)) FLog("  swap chain latency: %s could not be put back (%lu)", fglat::kLatencyVar, GetLastError());
 }
 
+// Witcher 3 tags HUD-less colour, depth and motion vectors. XeSS-FG 1.3.1
+// rejects mode 2 without a separate UI texture. Let the SDK select from the
+// actual inputs. Only change calls from the game itself, never an FG bridge.
+using FgGetVersion = int32_t (*)(uint16_t*);
+static FgGetVersion g_fgVersion;
+static bool g_witcherUI;
+static const void* WitcherInit(const void* params, void* caller, XefgInitParams& copy)
+{
+    if (!g_witcherUI || !params || !g_fgVersion) return params;
+    HMODULE owner = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)caller, &owner) || owner != GetModuleHandleW(nullptr)) return params;
+    uint16_t version[4] = {};
+    if (g_fgVersion(version) || version[0] != 1 || version[1] != 3 || version[2] != 1) return params;
+    static_assert(offsetof(XefgInitParams, uiMode) == 64);
+    if (static_cast<const XefgInitParams*>(params)->uiMode != 2) return params;
+    memcpy(&copy, params, offsetof(XefgInitParams, uiMode));
+    copy.uiMode = 0;  // XEFG_SWAPCHAIN_UI_MODE_AUTO
+    FLog("Witcher 3: XeSS-FG 1.3.1 UI mode 2 -> AUTO");
+    return &copy;
+}
+
 // xefgSwapChainD3D12InitFromSwapChain(ctx, queue, params)
 static int32_t Hook_XefgInit(void* ctx, void* queue, const void* params)
 {
     XefgInitBefore("xefgSwapChainD3D12InitFromSwapChain", ctx, params);
     SwapChainBefore(ctx, params, _ReturnAddress());
     int32_t r = -1;
+    XefgInitParams copy = {};
+    params = WitcherInit(params, _ReturnAddress(), copy);
     __try { r = g_fgInit(ctx, queue, params); }
     __finally { SwapChainAfter(); }   // also when the call is left by an exception: the frame latency never stays
     XefgInitAfter(ctx, r);
@@ -318,11 +342,21 @@ static int32_t Hook_XefgSetNum(void* ctx, uint32_t n)
 struct XefgFrameConstants { float view[16], proj[16], jitterX, jitterY, mvScaleX, mvScaleY; uint32_t reset; float renderTime; };
 typedef int32_t (*PFN_XefgTagConstants)(void* ctx, uint32_t id, const XefgFrameConstants* c);
 static PFN_XefgTagConstants g_fgTagConstants;
+struct XefgPresentStatus { uint32_t framesPresented; int32_t frameGenResult; uint32_t enabled; };
+using GetPresentStatus = int32_t (*)(void*, XefgPresentStatus*);
+static GetPresentStatus g_getPresentStatus;
 static int32_t Hook_XefgTagConstants(void* ctx, uint32_t id, const XefgFrameConstants* c)
 {
     static volatile LONG n;
     LONG k = InterlockedIncrement(&n);
     if (!g_scVt) ProxyFromContext(ctx);
+    if (g_fgLog && g_witcherUI && g_getPresentStatus && k > 1 && (k <= 6 || k % 120 == 0))
+    {
+        XefgPresentStatus status = {};
+        if (g_getPresentStatus(ctx, &status) == 0)
+            FLog("last present before id %u: framesPresented=%u frameGenResult=%d enabled=%u",
+                 id, status.framesPresented, status.frameGenResult, status.enabled);
+    }
     if (g_fgLog && c && (k % 300 == 0 || k % 300 == 1))
     {
         char b[1024]; int o = 0;
@@ -508,6 +542,8 @@ static bool XefgInstallHooks()
     {
         char path[MAX_PATH] = {}; GetModuleFileNameA(m, path, MAX_PATH);
         FLog("libxess_fg.dll at %p: %s", m, path);
+        g_getPresentStatus = (GetPresentStatus)GetProcAddress(m, "xefgSwapChainGetLastPresentStatus");
+        g_fgVersion = (FgGetVersion)GetProcAddress(m, "xefgSwapChainGetVersion");
         g_fgSetLog = (PFN_XefgSetLog) GetProcAddress(m, "xefgSwapChainSetLoggingCallback");
         g_fgGetInit = (PFN_XefgGetInit) GetProcAddress(m, "xefgSwapChainD3D12GetInitializationParameters");
         g_fgDestroy = (PFN_XefgDestroy) GetProcAddress(m, "xefgSwapChainDestroy");
@@ -567,6 +603,7 @@ void StartXefgHook()
     // IGDEXT_XEFG_LATENCY_FRAMES sets, the swap chain's images (IGDEXT_XEFG_SWAPCHAIN_IMAGES) or XeSS-FG's Present on
     // a thread of the shim (IGDEXT_XEFG_ASYNC, also read by StartXellHook) need the hooks
     char b[8];
+    g_witcherUI = g_witcherGame && !(GetEnvironmentVariableA("IGDEXT_XEFG_AUTO_UI", b, sizeof(b)) == 1 && b[0] == '0');
     g_fgLog = GetEnvironmentVariableA("IGDEXT_XEFG_LOG", b, sizeof(b)) > 0 && atoi(b);
     bool raise = GetEnvironmentVariableA("XESS_FG", b, sizeof(b)) > 0 && atoi(b) >= 2;   // also 2..4: the game's own number
     g_fgVendor = raise && !(GetEnvironmentVariableA("IGDEXT_XEFG_VENDOR", b, sizeof(b)) > 0 && atoi(b) == 0);
@@ -574,7 +611,7 @@ void StartXefgHook()
     g_imgSwitch = fglat::ReadImagesSwitch();
     if (g_latSwitch.bad) FLog("%s is none of auto, off and 1 to %d: ignored", fglat::kLatencySwitch, fglat::kVkd3dLatencyMax);
     if (g_imgSwitch.bad) FLog("%s is none of auto, off and %d to %d: ignored", fglat::kImagesSwitch, fglat::kImagesMin, fglat::kImagesMax);
-    if (!g_fgLog && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
+    if (!g_witcherUI && !g_fgLog && !raise && !g_capAuto && !g_xefgAsync && g_latSwitch.mode != fglat::Fixed &&
         g_imgSwitch.mode == fglat::Off)
         return;
     g_fgWanted = true;

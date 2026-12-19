@@ -14,6 +14,7 @@
 
 // IGDEXT_XELL_LOG=1: lines for C:\igdext_xell.log
 inline bool g_log = false;
+inline bool g_witcherGame = false;
 static void XLog(const char* fmt, ...)
 {
     if (!g_log) return;
